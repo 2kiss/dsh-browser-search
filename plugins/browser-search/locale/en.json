@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Browser Search",
-    "description": "Windows alpha: real-browser Google search and readable screenshots in DSH at 130% scale. Jump to deep text with browser_find, open results by number, and approve access once. No focus theft or shared clipboard.",
+    "description": "Windows alpha. Search Google and open pages in an installed browser at 130% scale. DSH shows each screenshot the model receives. Includes one-time consent and in-page text search.",
     "detail": "docs/DETAIL.md"
   }
 }

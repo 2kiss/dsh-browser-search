@@ -67,7 +67,7 @@ namespace BrowserSearch.Host
 
     internal static class Program
     {
-        private const string Version = "0.3.0-alpha.1";
+        private const string Version = "0.3.0-alpha.3";
         private const double DefaultPageScale = 1.30;
         private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CLOSE = 0x0010;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };

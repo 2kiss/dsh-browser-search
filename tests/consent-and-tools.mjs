@@ -40,7 +40,7 @@ const ctx = {
 apply(ctx)
 
 assert.deepEqual([...tools.keys()].sort(), ['browser_fetch', 'browser_find', 'browser_search', 'browser_search_doctor', 'browser_view'])
-assert.match(ctx.guide.text, /preferred web interface/)
+assert.match(ctx.guide.text, /use them for web lookups/)
 assert.match(ctx.guide.text, /browser_find/)
 assert.equal(ctx.guide.interpolate, false)
 console.log('REGISTERED', [...tools.keys()].join(', '), 'prompt_chars=', ctx.guide.text.length)
@@ -55,7 +55,7 @@ const doctor = async () => {
   return result
 }
 const before = await doctor()
-assert.equal(before.version, '0.3.0-alpha.1')
+assert.equal(before.version, '0.3.0-alpha.3')
 assert.equal(before.consent.required, true)
 assert.equal(before.consent.granted, false)
 assert.equal(before.running, null)
@@ -71,7 +71,9 @@ assert.ok(existsSync(consentFile), 'positive answer must be persisted')
 assert.equal(JSON.parse(readFileSync(consentFile, 'utf8')).granted, true)
 assert.equal(search.ok, true)
 assert.equal(search.pageScaleFactor, 1.3)
-assert.ok(search.image.width >= 1400 && search.image.width <= 1500, '130% scale should keep readable ~1440px capture')
+assert.equal(search.image.fullPage, undefined)
+assert.ok(search.image.width >= 1400 && search.image.width <= 1500, '130% viewport capture stays near 1440px wide')
+assert.ok(search.image.height >= 850 && search.image.height <= 950)
 assert.ok(search.results.length >= 5)
 const blocks = tools.get('browser_search').output.render({}, search)
 assert.equal(blocks[0].type, 'image')
@@ -85,8 +87,8 @@ assert.equal(after.running.browser, 'firefox')
 const view = await tools.get('browser_view').execute({ scroll: 'down', pages: 1 }, exec)
 assert.equal(view.kind, 'view')
 assert.equal(view.pageScaleFactor, 1.3)
-assert.ok(view.image.height >= 900 && view.image.width >= 1400)
-console.log('VIEW', view.session.title, `${view.image.width}x${view.image.height}`, 'scale=', view.pageScaleFactor)
+assert.ok(view.image.height >= 850 && view.image.width >= 1400)
+console.log('VIEW', view.session.title, `${view.image.width}x${view.image.height}`, 'scope=', view.image.captureScope)
 
 const find = await tools.get('browser_find').execute({ text: 'Bullish', occurrence: 1 }, exec)
 assert.equal(askCalls, 1, 'stored consent must not prompt again')
@@ -103,7 +105,7 @@ console.log('FIND', JSON.stringify(find.match).slice(0, 270), 'image_highlighted
 rmSync(consentFile)
 answerLabel = 'Отклонить'
 await assert.rejects(
-  () => tools.get('browser_view').execute({ scroll: 'down', pages: 1 }, exec),
+  () => tools.get('browser_view').execute({}, exec),
   /did not grant Browser Search consent.*No browser was launched/s,
 )
 assert.equal(askCalls, 2)

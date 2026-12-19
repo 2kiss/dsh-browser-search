@@ -44,27 +44,22 @@ async function saveConsent() {
   return record
 }
 
-const BROWSER_SEARCH_GUIDE = `## Browser Search — real-browser web access
+const BROWSER_SEARCH_GUIDE = `## Browser Search
 
-When browser_search, browser_fetch, browser_view or browser_find are available, Browser Search is the preferred web interface. The user installed it specifically so that you inspect real rendered pages as images, not only extracted text.
+When browser_search, browser_fetch, browser_view or browser_find are available, use them for web lookups and for opening pages. They return content-only screenshots of pages rendered in a real browser.
 
 Priority and consent
-- For web lookups, current facts, research, comparison, recommendations or verifying claims, start with browser_search instead of the built-in web_search. For a known page or a URL supplied by the user, use browser_fetch with url instead of text-only web_fetch. Use built-in web tools only when Browser Search is unavailable, the user explicitly asks for them, or Browser Search failed repeatedly and a text fallback is still useful; say when you fell back.
-- The first browser call may show the user a one-time consent card. Call the tool normally; do not ask for that permission only in prose. Never claim the user allowed it unless the tool succeeded. If consent is denied or unavailable, stop and tell the user. Delegated subagents cannot grant consent; browser calls that need consent must run in the user's root session.
+- For web search, use browser_search before web_search. For a known URL, use browser_fetch with url before web_fetch. Use built-in web tools if Browser Search is unavailable, the user asks for them, or it keeps failing and a text fallback would still help. Tell the user when you fall back.
+- The first browser call may open a consent card. Call the tool and let the user answer. Do not claim approval unless the tool succeeded. If consent is denied or unavailable, stop and report it. Subagents cannot grant consent; the call must run in the user's root session.
 
-Search
-- Use browser_search({query}) with a short, specific query. Omit browser to use the current/default browser, or pass browser:"firefox"|"edge"|"chrome" when the user asks for one or the current browser fails. Keep the same browser during one investigation.
-- The attached screenshot is your primary observation. Read it before acting. The numbered results come from the browser accessibility tree and include off-screen results; they are navigation choices, not a substitute for the image.
-- Open a chosen result with browser_fetch({result:N}) rather than inventing its final URL. Numbering belongs to the latest search in this browser session. If no listed result fits, reformulate the search or pass a known URL directly.
-
-Reading a page without wasting views
-- browser_fetch and most browser_view calls return a full current-window screenshot. The browser runs at about 130% scale so default text and controls are larger. Prefer browser_search, browser_fetch, browser_view and browser_find; do not try to embed or call the native executable directly.
-- Read the visible screenshot, then target the next view. Use browser_find({text, occurrence}) to jump directly to content on a long page, including text far below the fold; the returned screenshot outlines the match. Search for distinctive words from the question, then inspect the surrounding screenshot.
-- If an exact phrase is not found, try a shorter root word or a synonym; occurrences are counted in accessibility-tree order. Use occurrence to inspect another match of the same phrase.
-- Use browser_view({scroll:"down"|"up", pages:N}) for nearby material, scroll:"top" to return to the top, and scroll:"bottom" then scroll:"up" to inspect deep sections or footers. Do not request a large number of blind pages when browser_find can locate the relevant section.
-- Use region percentages only to crop the current screenshot and zoom only to enlarge already captured pixels. Cropping and zoom cannot reveal text that was never rendered in the capture. If small text is still hard to read, inspect a tighter region or use browser_find to bring the passage into view instead of guessing.
-- Do not treat links, snippets, ads, AI summaries or inaccessible parts as verified page content. Base claims on what is visibly readable, cite the source you actually opened, and state uncertainty or blockage plainly (for example captcha, paywall, sign-in request, cookie wall or empty page).
-- The browser profile is a dedicated anonymous profile, not the user's browser and not their logged-in session. Do not attempt logins, purchases, form submissions, downloads or other side effects; the plugin is for reading public pages. Finish with a concise answer that synthesizes what the screenshots showed.`
+Search and reading
+- Give browser_search({query}) a short, specific query. Omit browser to keep the current default, or pass browser:"firefox"|"edge"|"chrome" when requested or when the current browser fails. Keep one browser for the task unless it stops working.
+- Read the attached screenshot before choosing the next action. Numbered results come from the browser accessibility tree and include results below the visible area. Open one with browser_fetch({result:N}); the numbers belong to the latest search. If none fits, change the query or pass a known URL.
+- Screenshots show the page content without browser tabs or toolbars. The browser runs at 130% scale. browser_view can scroll down, up, top or bottom and returns another viewport screenshot. region crops that current screenshot by percentages; zoom from 1 to 4 enlarges its pixels. Neither can show text outside the capture.
+- For a specific passage on a long page, use browser_find({text, occurrence}). It scrolls to the match and returns a screenshot with it outlined in amber. Read the surrounding text. If the exact phrase is absent, try a shorter root word or synonym. occurrence selects among matches in accessibility-tree order.
+- Avoid scrolling through many unrelated screens. Locate relevant words with browser_find first. A full-document screenshot is not currently available, so deep content requires live scrolling or search.
+- Rely only on text you can read. Links, snippets, ads, AI summaries and unreadable areas do not establish page content. Cite the page you opened. Report captchas, paywalls, sign-in prompts, cookie walls or empty pages instead of guessing.
+- The separate browser profile is anonymous. Do not attempt logins, purchases, forms, downloads or other side effects. At the end, answer briefly from what the screenshots showed.`
 
 class NativeHost {
   constructor() {
@@ -186,16 +181,18 @@ function clip(text, max) {
 
 function resultSummary(value) {
   const kind = value.kind === 'search' ? 'Real-browser web search' : value.kind === 'view' ? 'Real-browser viewport' : value.kind === 'find' ? 'Real-browser in-page find' : 'Real-browser page'
+  const img = value.image
   const lines = [
-    `${kind} — ${value.session.title || '(untitled)'}`,
-    `Browser: ${value.session.browser} at ${Math.round((value.pageScaleFactor || 1.30) * 100)}% default scale. Screenshot ${value.image.width}x${value.image.height}px (source window ${value.image.sourceWidth}x${value.image.sourceHeight}px).`,
+    `${kind}: ${value.session.title || '(untitled)'}`,
+    `Browser: ${value.session.browser} at ${Math.round((value.pageScaleFactor || 1.30) * 100)}% default scale. `,
   ]
+  lines[1] += `Viewport screenshot ${img.width}x${img.height}px.`
   if (value.kind === 'find' && value.match) {
     const m = value.match
     lines.push(`Find "${m.text}", occurrence ${m.occurrence} of ${m.totalAccessibleMatches} accessible match(es): ${m.highlighted ? 'scrolled into view and outlined in amber on the screenshot' : 'no visible outline could be placed'}.`)
   }
   if (value.results?.length) {
-    lines.push('Results exposed by the browser accessibility tree (opaque Google redirect URLs are intentionally hidden); open one with browser_fetch { "result": N }:')
+      lines.push('Results from the browser accessibility tree (opaque Google redirect URLs are hidden); open one with browser_fetch({result:N}):')
     for (const item of value.results) lines.push(`[${item.result}] ${clip(item.title, 240)}`)
   } else if (value.links?.length) {
     const useful = value.links.filter((item) => {
@@ -207,12 +204,12 @@ function resultSummary(value) {
     }).slice(0, 20)
     if (useful.length) {
       lines.push('Links exposed by the current page:')
-      for (const item of useful) lines.push(`- ${clip(item.title || '(untitled link)', 100)} — ${clip(item.url, 220)}`)
+      for (const item of useful) lines.push(`- ${clip(item.title || '(untitled link)', 100)}: ${clip(item.url, 220)}`)
     }
   }
-  if (value.kind === 'view') lines.push('Use browser_view to scroll (top/bottom/up/down), crop with region percentages of the current screenshot, or enlarge a region with zoom 1–4. Use browser_find to jump to a phrase on a long page.')
-  else if (value.kind === 'find') lines.push('Inspect the outlined passage and its surrounding context. Use browser_view scroll down/up to read more, or browser_find with another phrase or occurrence to jump elsewhere.')
-  else lines.push('Use browser_fetch to open a chosen result or URL, browser_find to jump to specific text on a long page, and browser_view to scroll, crop or enlarge the screenshot.')
+  if (value.kind === 'view') lines.push('Use browser_view scroll up/down to move the live page, region to crop this screenshot, or zoom to enlarge its pixels. Use browser_find to jump to a phrase.')
+  else if (value.kind === 'find') lines.push('Inspect the outlined passage and nearby text. Use browser_view scroll up/down to read more, or browser_find with another phrase or occurrence.')
+  else lines.push('Use browser_fetch to open a result or URL, browser_view to scroll or crop, and browser_find to jump to specific text.')
   return lines.join('\n')
 }
 
@@ -286,7 +283,7 @@ export function apply(ctx) {
 
   const searchTool = {
     name: 'browser_search',
-    description: 'Preferred real-browser web search. Opens Google in an installed Firefox, Edge or Chrome at 130% default browser scale and returns a readable PNG screenshot of the actual results page plus numbered choices, including results below the fold. Runs outside the user desktop without taking focus, changing the clipboard, extensions, CDP, or page scripts. The first call asks the user once for consent. Read the screenshot, then open a chosen result with browser_fetch({result:N}); use browser_find to jump to relevant text deep inside long pages.',
+    description: 'Search Google in an installed Firefox, Edge or Chrome at 130% scale. Returns a viewport screenshot and a numbered list of results from the accessibility tree, including off-screen results. The first call asks the user for consent. Open a result with browser_fetch({result:N}); use browser_view to scroll or crop and browser_find to jump to text.',
     parameters: {
       type: 'object',
       properties: {
@@ -307,7 +304,7 @@ export function apply(ctx) {
 
   const fetchTool = {
     name: 'browser_fetch',
-    description: 'Open a web page directly in the real browser at 130% default scale and return a readable PNG screenshot plus direct links. Pass result:N to activate the Nth numbered choice from the latest browser_search — including one far below the fold — or pass an absolute http(s) url to enter directly in the address bar. No text-only page representation and no shared clipboard are used. After fetching, use browser_find to jump straight to a relevant phrase deep in a long page, or browser_view for nearby scrolling, cropping, enlargement.',
+    description: 'Open a page in the real browser at 130% scale and return a viewport screenshot. Pass result:N for a numbered result from the latest browser_search, or an absolute http(s) url for the address bar. Use browser_find to locate a phrase on a long page; browser_view scrolls the live viewport, crops the screenshot, or enlarges pixels. No clipboard is used.',
     parameters: {
       type: 'object',
       properties: {
@@ -336,15 +333,15 @@ export function apply(ctx) {
 
   const viewTool = {
     name: 'browser_view',
-    description: 'Move the current real-browser page and capture another PNG at the browser’s 130% default scale. scroll moves the actual viewport: top, bottom, up or down by pages; use bottom then up to reach deep sections. region crops the resulting screenshot using percentages of that screenshot (x_percent/y_percent from top-left, width_percent/height_percent); zoom 1–4 enlarges the crop for small text. Percent regions refer to the captured current browser window, not full-document height. Default returns a fresh screenshot without moving. To locate specific content on a long page, prefer browser_find.',
+    description: 'Move the live page or capture its current viewport. scroll accepts top, bottom, up or down; pages sets the number of steps for up or down. region crops the viewport screenshot with x_percent, y_percent, width_percent and height_percent; zoom from 1 to 4 enlarges pixels in the crop. Region percentages refer to the current viewport screenshot. With no arguments returns a fresh viewport screenshot. Use browser_find to locate specific text on long pages.',
     parameters: {
       type: 'object',
       properties: {
-        scroll: { type: 'string', enum: ['top', 'bottom', 'up', 'down'], description: 'Move the real page viewport before capturing.' },
+        scroll: { type: 'string', enum: ['top', 'bottom', 'up', 'down'], description: 'Move the live page viewport before capturing.' },
         pages: { type: 'integer', minimum: 1, maximum: 50, description: 'Viewport steps for scroll up/down. Default 1.' },
         region: {
           type: 'object',
-          description: 'Optional crop of the captured browser screenshot. All percentages are relative to the full browser-window screenshot.',
+          description: 'Optional crop of the current viewport screenshot.',
           properties: {
             x_percent: { type: 'number', minimum: 0, maximum: 100 },
             y_percent: { type: 'number', minimum: 0, maximum: 100 },
@@ -368,7 +365,7 @@ export function apply(ctx) {
 
   const findTool = {
     name: 'browser_find',
-    description: 'Find text inside the current real-browser page and jump straight to that passage, even thousands of pixels below the fold. Uses the browser accessibility tree only to locate the text; returns a PNG screenshot with the matched passage outlined in amber and its surrounding context readable. No page script, DOM injection, or text-only page dump. The search scrolls the real viewport. If a phrase is absent, try a shorter distinctive root word or synonym; use occurrence to choose among repeated matches.',
+    description: 'Find text in the current page, scroll the live viewport to that passage and return a screenshot with the match outlined in amber. Works for passages far below the visible area. The accessibility tree only locates the text; no page script or DOM injection. If the phrase is absent, try a shorter root word or synonym. occurrence selects among repeated matches.',
     parameters: {
       type: 'object',
       properties: {
@@ -391,7 +388,7 @@ export function apply(ctx) {
 
   const doctorTool = {
     name: 'browser_search_doctor',
-    description: 'Check Browser Search consent state, native-host readiness and which real browsers are installed. Does not launch a browser, ask for consent, send input, or touch the clipboard.',
+    description: 'Report the Browser Search host version, installed browsers and whether the user has granted consent. Does not launch a browser, request consent, send input or use the clipboard.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: {}, render: doctorRender },
     isConcurrencySafe: () => true,

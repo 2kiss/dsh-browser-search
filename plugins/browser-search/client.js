@@ -16,22 +16,22 @@ window.__ModuleLoader__.load({
         eyebrow: 'BROWSER SEARCH',
         'kind.search': 'Web search',
         'kind.fetch': 'Page opened',
-        'kind.view': 'Viewport captured',
-        'kind.find': 'Found on page',
-        running: 'Opening a real browser…',
-        runningHint: 'After one-time consent, the actual screenshot will appear here for both you and the model.',
-        loading: 'Developing the preview…',
-        unavailable: 'Screenshot preview unavailable',
-        retry: 'Try loading the preview again',
-        failed: 'Browser Search could not complete this call',
-        open: 'Open the full-size screenshot that the model received',
-        delivered: 'Screenshot delivered to the model',
-        enlarge: 'Click to enlarge',
+        'kind.view': 'Viewport',
+        'kind.find': 'Find in page',
+        running: 'Opening browser…',
+        runningHint: 'Once access is approved, the screenshot sent to the model will appear here.',
+        loading: 'Loading screenshot…',
+        unavailable: 'Screenshot could not be loaded',
+        retry: 'Load the screenshot again',
+        failed: 'Browser Search call failed',
+        open: 'Open the screenshot the model received',
+        delivered: 'Screenshot sent to the model',
+        enlarge: 'Enlarge',
         modelView: 'Model view',
         results_one: '{{count}} result',
         results_other: '{{count}} results',
         zoom: '{{percent}}% scale',
-        close: 'Close preview',
+        close: 'Close',
         dialog: 'Screenshot received by the model',
         firefox: 'Firefox',
         edge: 'Edge',
@@ -42,23 +42,23 @@ window.__ModuleLoader__.load({
         region: 'Превью Browser Search — что видит модель',
         eyebrow: 'BROWSER SEARCH',
         'kind.search': 'Веб-поиск',
-        'kind.fetch': 'Открытая страница',
-        'kind.view': 'Новый ракурс',
+        'kind.fetch': 'Страница открыта',
+        'kind.view': 'Снимок экрана',
         'kind.find': 'Поиск по странице',
-        running: 'Открываю настоящий браузер…',
-        runningHint: 'После разового согласия здесь появится реальный скриншот — тот же, что увидит модель.',
-        loading: 'Проявляю превью…',
-        unavailable: 'Превью снимка недоступно',
-        retry: 'Попробовать загрузить превью ещё раз',
-        failed: 'Browser Search не смог выполнить этот вызов',
-        open: 'Открыть полноразмерный скриншот, который получила модель',
-        delivered: 'Скриншот передан модели',
-        enlarge: 'Нажмите, чтобы увеличить',
+        running: 'Открываю браузер…',
+        runningHint: 'Если пользователь разрешит доступ, здесь появится скриншот, который получит модель.',
+        loading: 'Загрузка снимка…',
+        unavailable: 'Не удалось загрузить снимок',
+        retry: 'Загрузить снимок ещё раз',
+        failed: 'Вызов Browser Search завершился ошибкой',
+        open: 'Открыть скриншот, который получила модель',
+        delivered: 'Снимок передан модели',
+        enlarge: 'Увеличить',
         modelView: 'Видит модель',
         results_one: '{{count}} результат',
         results_other: '{{count}} результатов',
         zoom: 'масштаб {{percent}}%',
-        close: 'Закрыть просмотр',
+        close: 'Закрыть',
         dialog: 'Скриншот, полученный моделью',
         firefox: 'Firefox',
         edge: 'Edge',
@@ -82,6 +82,7 @@ window.__ModuleLoader__.load({
 .bsv-frame{position:relative;display:block;width:100%;padding:0;margin:0;overflow:hidden;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:#0b1220;color:#e2e8f0;cursor:zoom-in;appearance:none;text-align:left;isolation:isolate;box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
 .bsv-frame:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
 .bsv-frame.bsv-wait{cursor:default}
+.bsv-frame.bsv-tall{background:radial-gradient(120% 130% at 50% 0%,#172554 0%,#0b1220 58%,#090e1a 100%)}
 .bsv-img{display:block;width:100%;height:100%;object-fit:contain;transition:transform .45s cubic-bezier(.2,.8,.2,1),filter .3s ease}
 .bsv-frame:hover .bsv-img{transform:scale(1.025);filter:saturate(1.04)}
 .bsv-frame:hover .bsv-viewtag{background:rgba(8,15,30,.86);border-color:rgba(125,211,252,.42)}
@@ -228,7 +229,9 @@ window.__ModuleLoader__.load({
               h('div', null, h('strong', null, t('failed')), h('span', { className: 'bsv-error-body' }, message)))))
       }
 
-      const ratio = attachment.width && attachment.height ? `${attachment.width} / ${attachment.height}` : '16 / 10'
+      const rawRatio = attachment.width && attachment.height ? attachment.width / attachment.height : 1.6
+      const tall = rawRatio < 0.8
+      const ratio = tall ? '16 / 10' : `${attachment.width} / ${attachment.height}`
       const chips = []
       if (info.browser) chips.push(h('span', { key: 'browser', className: 'bsv-chip bsv-brand' }, browserName))
       if (info.scale) chips.push(h('span', { key: 'scale', className: 'bsv-chip bsv-optional' }, t('zoom', { percent: info.scale })))
@@ -258,7 +261,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'bsv-heading' }, h('span', { className: 'bsv-eyebrow' }, t('eyebrow')), h('span', { className: 'bsv-title', title: info.title || t(kindKey) }, info.title || t(kindKey))),
             chips.length > 0 ? h('div', { className: 'bsv-chips' }, chips) : null),
           h('button', {
-            type: 'button', className: `bsv-frame${failed || !src ? ' bsv-wait' : ''}`, style: { aspectRatio: ratio },
+            type: 'button', className: `bsv-frame${tall ? ' bsv-tall' : ''}${failed || !src ? ' bsv-wait' : ''}`, style: { aspectRatio: ratio },
             title: failed ? t('retry') : src ? t('open') : t('loading'),
             'aria-label': failed ? t('retry') : t('open'),
             onClick: failed ? retry : src ? () => setOpen(true) : undefined, tabIndex: failed ? 0 : undefined,
