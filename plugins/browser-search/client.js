@@ -31,11 +31,12 @@ window.__ModuleLoader__.load({
         results_one: '{{count}} result',
         results_other: '{{count}} results',
         zoom: '{{percent}}% scale',
+        snapshot: 'Snapshot ≤2048px',
+        continuation: 'Next unseen tile',
         close: 'Close',
         dialog: 'Screenshot received by the model',
         firefox: 'Firefox',
         edge: 'Edge',
-        chrome: 'Chrome',
         'state.ok': 'Ready',
       },
       ru: {
@@ -58,11 +59,12 @@ window.__ModuleLoader__.load({
         results_one: '{{count}} результат',
         results_other: '{{count}} результатов',
         zoom: 'масштаб {{percent}}%',
+        snapshot: 'Снапшот ≤2048px',
+        continuation: 'Продолжение',
         close: 'Закрыть',
         dialog: 'Скриншот, полученный моделью',
         firefox: 'Firefox',
         edge: 'Edge',
-        chrome: 'Chrome',
         'state.ok': 'Готово',
       },
     }
@@ -143,7 +145,7 @@ window.__ModuleLoader__.load({
       const text = parts.filter((p) => p && p.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n')
       const first = text.split('\n')[0] || ''
       let title = first
-      for (const prefix of ['Real-browser in-page find', 'Real-browser viewport', 'Real-browser web search', 'Real-browser page', 'Browser full-page screenshot region', 'Browser full-page screenshot']) {
+      for (const prefix of ['Browser snapshot continuation (not the full page)', 'Browser snapshot (not the full page)', 'Real-browser in-page find', 'Real-browser viewport', 'Real-browser web search', 'Real-browser page', 'Browser full-page screenshot region', 'Browser full-page screenshot']) {
         const separator = title.startsWith(prefix + ': ') ? ': ' : title.startsWith(prefix + ' — ') ? ' — ' : null
         if (separator) { title = title.slice(prefix.length + separator.length); break }
       }
@@ -157,6 +159,8 @@ window.__ModuleLoader__.load({
         scale: meta ? Number(meta[2]) : null,
         results: resultLines,
         match: match ? match[1] : null,
+        snapshot: first.startsWith('Browser snapshot'),
+        continuation: first.startsWith('Browser snapshot continuation'),
         images,
       }
     }
@@ -235,7 +239,8 @@ window.__ModuleLoader__.load({
       const ratio = tall ? '16 / 10' : `${attachment.width} / ${attachment.height}`
       const chips = []
       if (info.browser) chips.push(h('span', { key: 'browser', className: 'bsv-chip bsv-brand' }, browserName))
-      if (info.scale) chips.push(h('span', { key: 'scale', className: 'bsv-chip bsv-optional' }, t('zoom', { percent: info.scale })))
+      if (info.snapshot) chips.push(h('span', { key: 'snapshot', className: 'bsv-chip' }, t(info.continuation ? 'continuation' : 'snapshot')))
+      if (info.scale && !info.snapshot) chips.push(h('span', { key: 'scale', className: 'bsv-chip bsv-optional' }, t('zoom', { percent: info.scale })))
       if (info.results > 0) chips.push(h('span', { key: 'results', className: 'bsv-chip bsv-optional' }, t(info.results === 1 ? 'results_one' : 'results_other', { count: info.results })))
 
       const preview = failed

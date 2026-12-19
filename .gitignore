@@ -1,5 +1,6 @@
 # Local experiments, real browser profiles and captured test data
 .lab/
+.labcold-*/
 
 # Build and packaging outputs (rebuild with npm pack / native/build.ps1)
 dist/

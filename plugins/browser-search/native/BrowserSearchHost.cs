@@ -1,8 +1,9 @@
 // Browser Search native host for Windows.
-// Runs an ordinary installed Firefox, Edge or Chrome in a dedicated, non-displayed
-// desktop of the interactive window station. The browser keeps rendering and its
-// normal profile is not incognito. The user's desktop, input queue and clipboard
-// are never written to. Chromium's window bounds are outside every monitor.
+// Runs an ordinary installed Firefox or Microsoft Edge in a dedicated,
+// non-displayed desktop of the interactive window station. The browser keeps
+// rendering and its normal profile is not incognito. The user's desktop, input
+// queue and clipboard are never written to. The browser window is placed outside
+// every monitor.
 // No extension, CDP/DevTools, injected JavaScript, VM, virtual display driver,
 // external package, page DOM scraping, or synthetic SendInput is used.
 // Full-page images are produced and saved by the installed browsers themselves:
@@ -71,7 +72,13 @@ namespace BrowserSearch.Host
 
     internal static class Program
     {
-        private const string Version = "0.3.0-alpha.4";
+        private const string Version = "0.3.0-alpha.6";
+        private const int SnapshotLimitPx = 2048;
+        // Successful warm calls take roughly 0.1-3.6 s on the reference machine.
+        // This guard bounds the rare stalled native action so a tool call cannot
+        // wait for minutes. A small margin is reserved for serialization and
+        // attachment delivery so the end-to-end tool call stays within 5 s.
+        private const int RequestBudgetMs = 4950;
         private const double DefaultPageScale = 1.30;
         private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CLOSE = 0x0010;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
@@ -81,6 +88,31 @@ namespace BrowserSearch.Host
         private static BrowserSession active;
         private static string storedFullPagePath, storedFullPageEngine, storedFullPageMediaType;
         private static int storedFullPageWidth, storedFullPageHeight;
+        // Top-left pixel of the next automatically offered tile, or -1 when every
+        // tile has been returned. Tiles are delivered row by row, top to bottom.
+        private static int nextContinuationX = -1, nextContinuationY = -1;
+        private static readonly Stopwatch RequestTimer = new Stopwatch();
+        private static readonly List<string> TimingMarks = new List<string>();
+        private static long LastTimingMark;
+
+        private static void BeginTiming() { RequestTimer.Restart(); TimingMarks.Clear(); LastTimingMark = 0; }
+        private static void MarkTiming(string label)
+        {
+            long now = RequestTimer.ElapsedMilliseconds;
+            TimingMarks.Add(label + "=" + (now - LastTimingMark));
+            if (debugTiming) Console.Error.WriteLine("TIMING " + now.ToString(Inv) + "ms " + label);
+            LastTimingMark = now;
+        }
+        private static readonly bool debugTiming = Environment.GetEnvironmentVariable("DSH_BROWSER_SEARCH_DEBUG_TIMING") == "1";
+
+        private static void BudgetSleep(int ms)
+        {
+            if (RequestTimer.ElapsedMilliseconds + ms > RequestBudgetMs - 30)
+                throw new TimeoutException("The native browser operation reached its latency guard. The private browser instance is reset; retry the request.");
+            Thread.Sleep(ms);
+        }
+
+        private static bool BudgetExpired() { return RequestTimer.ElapsedMilliseconds >= RequestBudgetMs; }
 
         private static int Main(string[] args)
         {
@@ -121,6 +153,7 @@ namespace BrowserSearch.Host
                 if (line.Trim().Length == 0) continue;
                 Dictionary<string, object> req = null;
                 Dictionary<string, object> res = new Dictionary<string, object>();
+                BeginTiming();
                 try
                 {
                     req = Json.Deserialize<Dictionary<string, object>>(line);
@@ -146,6 +179,7 @@ namespace BrowserSearch.Host
                     res["error"] = ex.GetType().Name;
                     res["message"] = ex.Message;
                 }
+                res["durationMs"] = RequestTimer.ElapsedMilliseconds;
                 Console.WriteLine(Json.Serialize(res));
                 Console.Out.Flush();
                 if (req != null && Str(req, "op") == "quit") break;
@@ -167,7 +201,6 @@ namespace BrowserSearch.Host
             string[] paths;
             if (browser == "firefox") paths = new[] { Path.Combine(pf, "Mozilla Firefox", "firefox.exe"), Path.Combine(pf86, "Mozilla Firefox", "firefox.exe"), Path.Combine(local, "Mozilla Firefox", "firefox.exe") };
             else if (browser == "edge") paths = new[] { Path.Combine(pf86, "Microsoft", "Edge", "Application", "msedge.exe"), Path.Combine(pf, "Microsoft", "Edge", "Application", "msedge.exe"), Path.Combine(local, "Microsoft", "Edge", "Application", "msedge.exe") };
-            else if (browser == "chrome") paths = new[] { Path.Combine(pf, "Google", "Chrome", "Application", "chrome.exe"), Path.Combine(pf86, "Google", "Chrome", "Application", "chrome.exe"), Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe") };
             else throw new ArgumentException("Unsupported browser: " + browser);
             foreach (string p in paths) if (File.Exists(p)) return p;
             return null;
@@ -176,7 +209,7 @@ namespace BrowserSearch.Host
         private static Dictionary<string, object> InstalledBrowsers()
         {
             var dict = new Dictionary<string, object>();
-            foreach (string id in new[] { "firefox", "edge", "chrome" })
+            foreach (string id in new[] { "firefox", "edge" })
             {
                 string exe = FindExe(id);
                 dict[id] = new Dictionary<string, object> { { "installed", exe != null }, { "path", exe } };
@@ -194,11 +227,13 @@ namespace BrowserSearch.Host
             res["fullPage"] = new Dictionary<string, object>
             {
                 { "firefox", "Built-in Screenshot toolbar command: Save full page, then Download. PNG." },
-                { "edge", "Built-in Settings and more > Screenshot > Capture full page, then Save. JPEG." },
-                { "chrome", null }
+                { "edge", "Built-in Settings and more > Screenshot > Capture full page, then Save. JPEG." }
             };
             res["fullPageAssembly"] = "produced by the installed browser; no host-side viewport stitching";
             res["stitchedByHost"] = false;
+            res["defaultCapture"] = "auto";
+            res["snapshotLimitPx"] = SnapshotLimitPx;
+            res["defaultPolicy"] = "Firefox/Edge native full-page screenshot when both sides fit within 2048px; otherwise a bounded snapshot of the first tile with browser_view({continuation:true}) for unseen tiles. full_page:true is an explicit whole-page opt-in.";
             res["browsers"] = InstalledBrowsers();
             res["running"] = active == null ? null : SessionInfo(active);
             res["screenReadersNote"] = "UIA is used for native browser controls; no document text is returned as a page representation.";
@@ -239,12 +274,24 @@ namespace BrowserSearch.Host
                 "user_pref(\"browser.sessionstore.max_tabs_undo\", 0);",
                 "user_pref(\"intl.accept_languages\", \"en-US,en\");",
                 "user_pref(\"widget.windows.window_occlusion_tracking.enabled\", false);",
-                "user_pref(\"layout.css.devPixelsPerPx\", \"1.30\");"
+                "user_pref(\"layout.css.devPixelsPerPx\", \"1.30\");",
+                // Firefox's own automation opt-out for the first-run terms-of-use
+                // spotlight. Without it a new private profile can sit on a welcome
+                // overlay for several seconds before the toolbar is available.
+                "user_pref(\"browser.preonboarding.enabled\", false);",
+                "user_pref(\"termsofuse.bypassNotification\", true);"
             }) sb.AppendLine(line);
 
             // The dedicated profile saves built-in Screenshot output only inside this
             // host's temporary folder. Firefox creates the final directory itself.
             sb.AppendLine("user_pref(\"browser.download.useDownloadDir\", true);");
+            // Saving the built-in Screenshot through Download must not pop open
+            // Firefox's Downloads panel. If it stays open, the next posted Enter
+            // in the address bar triggers the Windows default error beep.
+            // Firefox opens the panel once even with alwaysOpenPanel=false while
+            // panel.shown is false, so mark that first-run onboarding as done.
+            sb.AppendLine("user_pref(\"browser.download.alwaysOpenPanel\", false);");
+            sb.AppendLine("user_pref(\"browser.download.panel.shown\", true);");
             sb.AppendLine("user_pref(\"browser.screenshots.folderList\", 2);");
             sb.AppendLine("user_pref(\"browser.screenshots.dir\", " + Json.Serialize(Path.Combine(dataDir, "shots", "firefox-native")) + ");");
 
@@ -302,10 +349,11 @@ namespace BrowserSearch.Host
             File.WriteAllText(prefsPath, Json.Serialize(prefs), new UTF8Encoding(false));
         }
 
-        private static BrowserSession StartBrowser(string browser, string requested)
+        private static BrowserSession StartBrowser(string browser, string requested, string initialUrl)
         {
             string exe = FindExe(browser);
             if (exe == null) throw new InvalidOperationException("Browser is not installed: " + browser);
+            if (string.IsNullOrEmpty(initialUrl)) initialUrl = "https://www.google.com/";
             string profile = Path.Combine(dataDir, "profiles", browser);
             if (browser == "firefox") WriteFirefoxProfile(profile);
             else
@@ -313,14 +361,15 @@ namespace BrowserSearch.Host
                 Directory.CreateDirectory(profile);
                 if (browser == "edge") WriteEdgeProfile(profile);
             }
+            MarkTiming("profile");
             string cmd;
             int logicalWidth = (int)Math.Round(1440 / DefaultPageScale), logicalHeight = (int)Math.Round(900 / DefaultPageScale);
             if (browser == "firefox")
-                cmd = "\"" + exe + "\" -no-remote -new-instance -profile \"" + profile + "\" -width " + logicalWidth + " -height " + logicalHeight + " \"https://www.google.com/\"";
+                cmd = "\"" + exe + "\" -no-remote -new-instance -profile \"" + profile + "\" -width " + logicalWidth + " -height " + logicalHeight + " \"" + initialUrl + "\"";
             else
             {
                 string firstRun = browser == "edge" ? "msEdgeFirstRunExperience," : "";
-                cmd = "\"" + exe + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-sync --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --force-device-scale-factor=1.30 --disable-features=" + firstRun + "CalculateNativeWinOcclusion --window-size=" + logicalWidth + "," + logicalHeight + " --window-position=-24000,80 --new-window --lang=en-US \"https://www.google.com/\"";
+                cmd = "\"" + exe + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-sync --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --force-device-scale-factor=1.30 --disable-features=" + firstRun + "CalculateNativeWinOcclusion --window-size=" + logicalWidth + "," + logicalHeight + " --window-position=-24000,80 --new-window --lang=en-US \"" + initialUrl + "\"";
             }
             var before = BrowserWindows(browser);
             var si = new Native.STARTUPINFO();
@@ -329,6 +378,7 @@ namespace BrowserSearch.Host
             Native.PROCESS_INFORMATION pi;
             if (!Native.CreateProcess(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false, 0x00000008, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi))
                 throw new InvalidOperationException("CreateProcess failed: " + Marshal.GetLastWin32Error());
+            MarkTiming("createProcess");
             Marshal.FreeHGlobal(si.lpDesktop);
             Native.CloseHandle(pi.hThread); Native.CloseHandle(pi.hProcess);
             IntPtr hwnd = IntPtr.Zero;
@@ -346,41 +396,59 @@ namespace BrowserSearch.Host
                 if (hwnd == IntPtr.Zero) Thread.Sleep(25);
             }
             if (hwnd == IntPtr.Zero) throw new TimeoutException("Browser did not open a window");
+            MarkTiming("waitWindow");
             uint pid; Native.GetWindowThreadProcessId(hwnd, out pid);
             var s = new BrowserSession { browser = browser, executable = exe, profile = profile, pid = (int)pid, rootPid = pi.dwProcessId, hwnd = hwnd, width = 1440, height = 900 };
             active = s;
-            Thread.Sleep(3800);
-            if (browser == "firefox") DismissFirefoxOnboarding(hwnd);
-            Thread.Sleep(1600);
+            if (browser == "firefox") ThreadPool.QueueUserWorkItem(delegate { try { DismissFirefoxOnboarding(hwnd, 1800); } catch { } });
+            MarkTiming("browserReady");
             return s;
         }
 
-        private static void DismissFirefoxOnboarding(IntPtr hwnd)
+        private static void DismissFirefoxOnboarding(IntPtr hwnd, int waitMs)
         {
-            try
+            var deadline = Stopwatch.StartNew();
+            while (deadline.ElapsedMilliseconds < waitMs)
             {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                var buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-                foreach (AutomationElement b in buttons)
+                try
                 {
-                    string nm = b.Current.Name ?? "";
-                    if (nm == "Продолжить" || nm == "Continue" || nm == "Начнём" || nm == "Start browsing")
+                    AutomationElement root = AutomationElement.FromHandle(hwnd);
+                    var buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                    foreach (AutomationElement b in buttons)
                     {
-                        object pat;
-                        if (b.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) { ((InvokePattern)pat).Invoke(); Thread.Sleep(1600); return; }
+                        string nm = b.Current.Name ?? "";
+                        if (nm == "Продолжить" || nm == "Continue" || nm == "Начнём" || nm == "Start browsing")
+                        {
+                            object pat;
+                            if (b.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                            {
+                                ((InvokePattern)pat).Invoke();
+                                return;
+                            }
+                        }
                     }
                 }
+                catch { }
+                Thread.Sleep(120);
             }
-            catch { }
         }
 
-        private static BrowserSession EnsureBrowser(string requested)
+        private static bool CanReuseActive(string requested)
         {
-            if (requested == null || requested == "auto") requested = active != null ? active.browser : (FindExe("firefox") != null ? "firefox" : FindExe("chrome") != null ? "chrome" : FindExe("edge") != null ? "edge" : "auto");
+            if (active == null || !Native.IsWindow(active.hwnd)) return false;
+            return requested == null || requested == "auto" || requested == active.browser;
+        }
+
+        private static BrowserSession EnsureBrowser(string requested, string initialUrl = null)
+        {
+            if (requested == null || requested == "auto") requested = active != null ? active.browser : (FindExe("firefox") != null ? "firefox" : FindExe("edge") != null ? "edge" : "auto");
             if (requested == "auto") throw new InvalidOperationException("No supported browser is installed");
             if (active != null && active.browser == requested && Native.IsWindow(active.hwnd)) return active;
             CloseBrowser();
-            return StartBrowser(requested, requested);
+            MarkTiming("closeOld");
+            BrowserSession started = StartBrowser(requested, requested, initialUrl);
+            MarkTiming("startup");
+            return started;
         }
 
         private static Dictionary<string, object> SessionInfo(BrowserSession s)
@@ -390,23 +458,56 @@ namespace BrowserSearch.Host
 
         private static void SetAddress(string value, BrowserSession s)
         {
-            AutomationElement root = AutomationElement.FromHandle(s.hwnd);
             AutomationElement bar = null;
-            if (s.browser == "firefox")
-                bar = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "urlbar-input"));
-            else
+            ValuePattern valuePattern = null;
+            var findSw = Stopwatch.StartNew();
+            while (findSw.ElapsedMilliseconds < 2500 && !BudgetExpired())
             {
-                var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
-                foreach (AutomationElement ed in edits) if (ed.Current.ClassName == "OmniboxViewViews") { bar = ed; break; }
+                try
+                {
+                    AutomationElement root = AutomationElement.FromHandle(s.hwnd);
+                    if (s.browser == "firefox")
+                        bar = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "urlbar-input"));
+                    else
+                    {
+                        bar = null;
+                        var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+                        foreach (AutomationElement ed in edits) if (ed.Current.ClassName == "OmniboxViewViews") { bar = ed; break; }
+                    }
+                    object pattern;
+                    if (bar != null && bar.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+                    {
+                        valuePattern = (ValuePattern)pattern;
+                        break;
+                    }
+                }
+                catch { bar = null; valuePattern = null; }
+                Thread.Sleep(30);
             }
-            if (bar == null) throw new InvalidOperationException("Native browser address field was not found");
-            object pat;
-            if (!bar.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) throw new InvalidOperationException("Native browser address field does not expose ValuePattern");
-            ((ValuePattern)pat).SetValue(value);
-            Thread.Sleep(180);
-            bar.SetFocus();
-            Thread.Sleep(120);
+            if (bar == null || valuePattern == null) throw new InvalidOperationException("Native browser address field was not found or was not ready for ValuePattern");
+            MarkTiming("addrFind");
+            RunUiaAsync("Address SetValue", delegate { valuePattern.SetValue(value); });
+            var valueWait = Stopwatch.StartNew();
+            bool valueApplied = false;
+            while (valueWait.ElapsedMilliseconds < 2000)
+            {
+                try { if (valuePattern.Current.Value == value) { valueApplied = true; break; } } catch { }
+                Thread.Sleep(15);
+            }
+            if (!valueApplied) throw new TimeoutException("Native browser address field did not accept the address in time");
+            MarkTiming("addrValueApplied");
+            RunUiaAsync("Address SetFocus", delegate { bar.SetFocus(); });
+            var focusWait = Stopwatch.StartNew();
+            bool focused = false;
+            while (focusWait.ElapsedMilliseconds < 2000)
+            {
+                try { if (bar.Current.HasKeyboardFocus) { focused = true; break; } } catch { }
+                Thread.Sleep(15);
+            }
+            if (!focused) throw new TimeoutException("Native browser address field did not take focus in time");
+            MarkTiming("addrFocusApplied");
             Press(s.hwnd, 0x0D);
+            MarkTiming("addrEnter");
         }
 
         private static void Press(IntPtr hwnd, int vk)
@@ -425,10 +526,36 @@ namespace BrowserSearch.Host
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < maxMs)
             {
+                if (BudgetExpired()) return;
                 if (sw.ElapsedMilliseconds >= minMs && done(TitleOf(s.hwnd))) break;
-                Thread.Sleep(150);
+                Thread.Sleep(40);
             }
-            Thread.Sleep(900);
+        }
+
+        private static bool LooksLikeLoadedTitle(string title)
+        {
+            string t = (title ?? "").Trim();
+            if (t.Length == 0) return false;
+            if (t == "Mozilla Firefox" || t == "Microsoft Edge" || t == "Google" || t == "New Tab" || t == "Новая вкладка" || t == "about:blank") return false;
+            if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || t.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return false;
+            if (t.StartsWith("Google —", StringComparison.Ordinal) || t.StartsWith("Google - Personal", StringComparison.Ordinal)) return false;
+            return true;
+        }
+
+        private static void WaitForStableTitle(BrowserSession s, int maxMs, int stableMs)
+        {
+            var sw = Stopwatch.StartNew();
+            string last = "";
+            long stableSince = 0;
+            while (sw.ElapsedMilliseconds < maxMs)
+            {
+                if (BudgetExpired()) return;
+                string current = TitleOf(s.hwnd);
+                if (!LooksLikeLoadedTitle(current)) { last = ""; stableSince = 0; }
+                else if (current != last) { last = current; stableSince = sw.ElapsedMilliseconds; }
+                else if (sw.ElapsedMilliseconds - stableSince >= stableMs) return;
+                Thread.Sleep(30);
+            }
         }
 
         private static Dictionary<string, object> Search(Dictionary<string, object> req, Dictionary<string, object> res)
@@ -436,21 +563,34 @@ namespace BrowserSearch.Host
             string query = Str(req, "query");
             if (string.IsNullOrWhiteSpace(query)) throw new ArgumentException("query is required");
             ClearStoredFullPage();
-            BrowserSession s = EnsureBrowser(Str(req, "browser"));
-            if (s.browser == "firefox")
+            string requested = Str(req, "browser");
+            bool reused = CanReuseActive(requested);
+            string targetBrowser = reused ? active.browser : (requested == "firefox" || requested == "edge" ? requested : (FindExe("firefox") != null ? "firefox" : "edge"));
+            // A cold call launches straight at the results URL, so startup overlaps
+            // navigation. A warm call enters the same URL through the address bar.
+            // Edge's native Web capture renders the lighter Google Web-results view
+            // consistently inside the latency budget; Firefox keeps its normal
+            // Google results layout and search entry behavior.
+            string searchUrl = "https://www.google.com/search?q=" + Uri.EscapeDataString(query);
+            if (targetBrowser == "edge") searchUrl += "&udm=14&hl=en";
+            BrowserSession s = EnsureBrowser(requested, searchUrl);
+            MarkTiming("ensure");
+            if (reused)
             {
-                // Firefox's default engine is Google: enter the query itself in the address bar.
-                SetAddress(query, s);
-                WaitForTitle(s, t => t.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0, 2500, 15000);
+                SetAddress(searchUrl, s);
+                MarkTiming("setAddress");
             }
-            else
-            {
-                // Edge's built-in omnibox default is Bing. A normal Google results URL keeps the search on Google.
-                string url = "https://www.google.com/search?q=" + Uri.EscapeDataString(query);
-                SetAddress(url, s);
-                WaitForTitle(s, t => t.IndexOf("Google", StringComparison.OrdinalIgnoreCase) >= 0 && !t.StartsWith("Google —", StringComparison.Ordinal), 3000, 16000);
-            }
-            return Describe(s, req, res, "search");
+            WaitForTitle(s, t => t.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0, 0, 10000);
+            MarkTiming("waitTitle");
+            // Google updates its title before its results and scripts settle. A
+            // native Firefox full-page render requested during that window can
+            // stall; Edge can also start a slow native render before the live
+            // results settle. Let both live results layouts finish first.
+            BudgetSleep(2200);
+            MarkTiming("searchSettle");
+            Dictionary<string, object> described = Describe(s, req, res, "search");
+            MarkTiming("describe");
+            return described;
         }
 
         private static Dictionary<string, object> Fetch(Dictionary<string, object> req, Dictionary<string, object> res)
@@ -462,21 +602,40 @@ namespace BrowserSearch.Host
                 BrowserSession current = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
                 string before = TitleOf(current.hwnd);
                 if (!InvokeResult(current.hwnd, resultIndex)) throw new InvalidOperationException("Search result #" + resultIndex + " is not available in the current browser page");
-                WaitForTitle(current, t => !string.IsNullOrEmpty(t) && t != before, 1200, 18000);
-                // The title can change on the first navigation commit, before layout and network fonts finish.
-                Thread.Sleep(4500);
-                return Describe(current, req, res, "fetch");
+                MarkTiming("invokeResult");
+                WaitForTitle(current, t => !string.IsNullOrEmpty(t) && t != before, 0, 3500);
+                MarkTiming("waitTitle");
+                BudgetSleep(1050);
+                MarkTiming("navigationSettle");
+                Dictionary<string, object> resulted = Describe(current, req, res, "fetch");
+                MarkTiming("describe");
+                return resulted;
             }
             string url = Str(req, "url");
             Uri uri;
             if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
                 throw new ArgumentException("url must be an absolute http(s) URL");
-            BrowserSession s = EnsureBrowser(Str(req, "browser"));
-            string old = TitleOf(s.hwnd);
-            SetAddress(uri.AbsoluteUri, s);
-            WaitForTitle(s, t => !string.IsNullOrEmpty(t) && t != old && t.IndexOf(uri.Host, StringComparison.OrdinalIgnoreCase) >= 0, 2500, 16000);
-            Thread.Sleep(1800);
-            return Describe(s, req, res, "fetch");
+            string requested = Str(req, "browser");
+            bool reused = CanReuseActive(requested);
+            BrowserSession s = EnsureBrowser(requested, uri.AbsoluteUri);
+            MarkTiming("ensure");
+            if (reused)
+            {
+                string old = TitleOf(s.hwnd);
+                SetAddress(uri.AbsoluteUri, s);
+                MarkTiming("setAddress");
+                WaitForTitle(s, t => !string.IsNullOrEmpty(t) && t != old, 0, 2800);
+            }
+            else
+            {
+                WaitForStableTitle(s, 9000, 180);
+            }
+            MarkTiming("waitTitle");
+            BudgetSleep(1050);
+            MarkTiming("navigationSettle");
+            Dictionary<string, object> described = Describe(s, req, res, "fetch");
+            MarkTiming("describe");
+            return described;
         }
 
         private static Dictionary<string, object> Describe(BrowserSession s, Dictionary<string, object> req, Dictionary<string, object> res, string kind)
@@ -488,11 +647,35 @@ namespace BrowserSearch.Host
             res["pageScaleFactor"] = DefaultPageScale;
             if (!Has(req, "capture") || Convert.ToBoolean(req["capture"]))
             {
-                if (!Has(req, "full_page") || Convert.ToBoolean(req["full_page"])) res["image"] = CaptureNativeFullPage(s);
-                else res["image"] = Capture(s, req);
+                if (Has(req, "full_page") && !Convert.ToBoolean(req["full_page"]))
+                {
+                    res["image"] = Capture(s, req);
+                }
+                else
+                {
+                    bool explicitFull = Has(req, "full_page") && Convert.ToBoolean(req["full_page"]);
+                    Dictionary<string, object> native = CaptureNativeFullPage(s);
+                    MarkTiming("capture");
+                    if (!explicitFull && (storedFullPageWidth > SnapshotLimitPx || storedFullPageHeight > SnapshotLimitPx))
+                    {
+                        // Large pages never return their whole native raster by
+                        // default. Only the first bounded tile is shown; the rest
+                        // stays in the original browser-saved file for continuation.
+                        res["image"] = CaptureBoundedSnapshot("auto-snapshot", true);
+                    }
+                    else
+                    {
+                        native["selection"] = explicitFull ? "explicit-full" : "auto-full";
+                        native["defaultLimitPx"] = SnapshotLimitPx;
+                        res["image"] = native;
+                    }
+                    MarkTiming("snapshotCrop");
+                }
             }
             res["links"] = Links(s.hwnd);
+            MarkTiming("links");
             res["results"] = Results(s.hwnd);
+            MarkTiming("results");
             return res;
         }
 
@@ -503,6 +686,8 @@ namespace BrowserSearch.Host
             storedFullPageMediaType = null;
             storedFullPageWidth = 0;
             storedFullPageHeight = 0;
+            nextContinuationX = -1;
+            nextContinuationY = -1;
         }
 
         private static bool Ready(AutomationElement e)
@@ -515,6 +700,7 @@ namespace BrowserSearch.Host
             var sw = Stopwatch.StartNew();
             while (true)
             {
+                if (BudgetExpired()) return null;
                 try
                 {
                     AutomationElement root = AutomationElement.FromHandle(hwnd);
@@ -523,7 +709,7 @@ namespace BrowserSearch.Host
                 }
                 catch { }
                 if (sw.ElapsedMilliseconds >= timeoutMs) return null;
-                Thread.Sleep(180);
+                Thread.Sleep(45);
             }
         }
 
@@ -533,6 +719,57 @@ namespace BrowserSearch.Host
             if (el == null || !el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
                 throw new InvalidOperationException("The browser's native control supports no Invoke action: " + label);
             ((InvokePattern)pat).Invoke();
+        }
+
+        private static volatile string asyncUiaError;
+        private static int pendingUiaActions;
+
+        private static void RunUiaAsync(string label, Action action)
+        {
+            Interlocked.Increment(ref pendingUiaActions);
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { action(); }
+                catch (Exception ex) { asyncUiaError = label + ": " + ex.Message; }
+                finally { Interlocked.Decrement(ref pendingUiaActions); }
+            });
+        }
+
+        private static void WaitForPendingUia(int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (Interlocked.CompareExchange(ref pendingUiaActions, 0, 0) > 0)
+            {
+                if (sw.ElapsedMilliseconds >= timeoutMs || BudgetExpired()) throw new TimeoutException("Native browser UI actions did not finish in time");
+                Thread.Sleep(8);
+            }
+        }
+
+        private static void InvokeNativeAsync(AutomationElement el, string label)
+        {
+            object pat;
+            if (el == null || !el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                throw new InvalidOperationException("The browser's native control supports no Invoke action: " + label);
+            InvokePattern invoke = (InvokePattern)pat;
+            RunUiaAsync(label, delegate { invoke.Invoke(); });
+        }
+
+        private static void ExpandNativeAsync(AutomationElement el, string label)
+        {
+            object pat;
+            if (el == null || !el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                throw new InvalidOperationException(label + ": ExpandCollapsePattern is unavailable");
+            ExpandCollapsePattern expand = (ExpandCollapsePattern)pat;
+            RunUiaAsync(label, delegate { expand.Expand(); });
+        }
+
+        private static void SelectNativeAsync(AutomationElement el, string label)
+        {
+            object pat;
+            if (el == null || !el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                throw new InvalidOperationException(label + ": SelectionItemPattern is unavailable");
+            SelectionItemPattern select = (SelectionItemPattern)pat;
+            RunUiaAsync(label, delegate { select.Select(); });
         }
 
         private static HashSet<string> SnapshotFiles(string dir)
@@ -585,7 +822,9 @@ namespace BrowserSearch.Host
                 return Ready(el) ? el : null;
             }, 12000);
             if (shot == null) throw new TimeoutException("Firefox's built-in Screenshot toolbar button was not found");
-            InvokeNative(shot, "Firefox Screenshot");
+            MarkTiming("ffShotButton");
+            InvokeNativeAsync(shot, "Firefox Screenshot");
+            MarkTiming("ffShotInvoke");
 
             AutomationElement full = WaitForAutomation(s.hwnd, root =>
             {
@@ -593,13 +832,20 @@ namespace BrowserSearch.Host
                 return Ready(el) ? el : null;
             }, 20000);
             if (full == null) throw new TimeoutException("Firefox's Screenshot panel did not offer its full-page action");
-            InvokeNative(full, "Firefox Save full page");
+            MarkTiming("ffFullReady");
+            InvokeNativeAsync(full, "Firefox Save full page");
+            MarkTiming("ffFullInvoke");
 
             AutomationElement download = WaitForAutomation(s.hwnd, FindFirefoxDownloadToolbar, 240000);
             if (download == null) throw new TimeoutException("Firefox did not finish rendering the full-page preview");
-            InvokeNative(download, "Firefox Download");
+            MarkTiming("ffPreviewRendered");
+            InvokeNativeAsync(download, "Firefox Download");
+            MarkTiming("ffDownloadInvoke");
 
             SavedNativeImage saved = WaitForNativeImage(nativeDir, before, 60000);
+            MarkTiming("ffFileSaved");
+            WaitForPendingUia(3500);
+            MarkTiming("uiaDrained");
             return StoreNativeImage("firefox-built-in-screenshot", saved);
         }
 
@@ -618,11 +864,12 @@ namespace BrowserSearch.Host
             {
                 AutomationElement close = EdgeControl(s.hwnd, "close_button_id");
                 if (close == null) return true;
-                InvokeNative(close, "Edge Web capture Close");
+                InvokeNativeAsync(close, "Edge Web capture Close");
                 var sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < 10000)
                 {
-                    Thread.Sleep(180);
+                    if (BudgetExpired()) return false;
+                    Thread.Sleep(35);
                     try
                     {
                         AutomationElement root = AutomationElement.FromHandle(s.hwnd);
@@ -648,9 +895,9 @@ namespace BrowserSearch.Host
                 return Ready(el) ? el : null;
             }, 12000);
             if (menu == null) throw new TimeoutException("Edge's Settings and more button was not found");
-            object pat;
-            if (!menu.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) throw new InvalidOperationException("Edge's main menu cannot be expanded through UI Automation");
-            ((ExpandCollapsePattern)pat).Expand();
+            MarkTiming("edgeMenuFound");
+            ExpandNativeAsync(menu, "Edge main menu expand");
+            MarkTiming("edgeMenuExpanded");
 
             AutomationElement screenshotItem = WaitForAutomation(s.hwnd, root =>
             {
@@ -661,7 +908,9 @@ namespace BrowserSearch.Host
                 return null;
             }, 12000);
             if (screenshotItem == null) throw new TimeoutException("Edge's built-in Screenshot menu item was not found");
-            InvokeNative(screenshotItem, "Edge menu Screenshot");
+            MarkTiming("edgeShotItemFound");
+            InvokeNativeAsync(screenshotItem, "Edge menu Screenshot");
+            MarkTiming("edgeShotInvoke");
 
             AutomationElement full = WaitForAutomation(s.hwnd, root =>
             {
@@ -677,8 +926,9 @@ namespace BrowserSearch.Host
                 return null;
             }, 20000);
             if (full == null) throw new TimeoutException("Edge's Web capture toolbar did not offer Capture full page");
-            if (!full.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) throw new InvalidOperationException("Edge's Capture full page option cannot be selected through UI Automation");
-            ((SelectionItemPattern)pat).Select();
+            MarkTiming("edgeFullOptionFound");
+            SelectNativeAsync(full, "Edge Capture full page");
+            MarkTiming("edgeFullSelected");
 
             AutomationElement save = WaitForAutomation(s.hwnd, root =>
             {
@@ -686,10 +936,16 @@ namespace BrowserSearch.Host
                 return Ready(el) ? el : null;
             }, 240000);
             if (save == null) throw new TimeoutException("Edge did not finish rendering the full-page capture");
-            InvokeNative(save, "Edge Web capture Save");
+            MarkTiming("edgeRendered");
+            InvokeNativeAsync(save, "Edge Web capture Save");
+            MarkTiming("edgeSaveInvoke");
 
             SavedNativeImage saved = WaitForNativeImage(nativeDir, before, 60000);
+            MarkTiming("edgeFileSaved");
             if (!CloseEdgeCaptureEditor(s)) throw new InvalidOperationException("Edge saved the capture, but its Web capture editor did not close");
+            MarkTiming("edgeEditorClosed");
+            WaitForPendingUia(3500);
+            MarkTiming("uiaDrained");
             return StoreNativeImage("edge-web-capture", saved);
         }
 
@@ -699,6 +955,8 @@ namespace BrowserSearch.Host
                 throw new NotSupportedException("A native full-page screenshot is available in installed Firefox and Microsoft Edge. This browser has no supported full-page screenshot command; omit full_page or pass full_page:false for a viewport capture.");
             try
             {
+                asyncUiaError = null;
+                MarkTiming("beforeCapture");
                 if (s.browser == "firefox") return CaptureWithFirefoxScreenshotUI(s);
                 return CaptureWithEdgeWebCaptureUI(s);
             }
@@ -706,8 +964,8 @@ namespace BrowserSearch.Host
             {
                 // An interrupted native capture can leave its editor open. Reset the
                 // private browser instance so the next tool call starts cleanly.
-                CloseBrowser();
-                throw new InvalidOperationException("The browser's native full-page screenshot failed: " + ex.Message, ex);
+                CloseBrowser(BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs - 350);
+                throw new InvalidOperationException("The browser's native full-page screenshot failed: " + ex.Message + (asyncUiaError != null ? " Background UI action: " + asyncUiaError : ""), ex);
             }
         }
 
@@ -720,6 +978,7 @@ namespace BrowserSearch.Host
             res["clipboardUsed"] = false;
             res["pageScaleFactor"] = DefaultPageScale;
             res["image"] = CaptureNativeFullPage(s);
+            ((Dictionary<string, object>)res["image"])["selection"] = "explicit-full";
             res["links"] = Links(s.hwnd);
             res["results"] = Results(s.hwnd);
             return res;
@@ -765,6 +1024,7 @@ namespace BrowserSearch.Host
             long lastLen = -1, lastStamp = -1, stableSince = 0;
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
+                if (BudgetExpired()) return null;
                 if (Directory.Exists(dir))
                 {
                     foreach (string path in Directory.GetFiles(dir))
@@ -780,12 +1040,12 @@ namespace BrowserSearch.Host
                             lastPath = path; lastLen = len; lastStamp = stamp; stableSince = sw.ElapsedMilliseconds;
                             continue;
                         }
-                        if (sw.ElapsedMilliseconds - stableSince < 350) continue;
+                        if (sw.ElapsedMilliseconds - stableSince < 110) continue;
                         SavedNativeImage info = InspectSavedImage(path);
                         if (info != null) return info;
                     }
                 }
-                Thread.Sleep(180);
+                Thread.Sleep(25);
             }
             throw new TimeoutException("The browser did not finish saving its native full-page screenshot inside its temporary folder");
         }
@@ -800,6 +1060,8 @@ namespace BrowserSearch.Host
             storedFullPageMediaType = saved.mediaType;
             storedFullPageWidth = saved.width;
             storedFullPageHeight = saved.height;
+            nextContinuationX = -1;
+            nextContinuationY = -1;
             return new Dictionary<string, object>
             {
                 { "path", outPath }, { "width", saved.width }, { "height", saved.height },
@@ -811,18 +1073,176 @@ namespace BrowserSearch.Host
             };
         }
 
+        private static Dictionary<string, object> StoredFullPageResult(string selection)
+        {
+            if (string.IsNullOrEmpty(storedFullPagePath) || !File.Exists(storedFullPagePath))
+                throw new InvalidOperationException("No saved browser-native full-page screenshot is available. Run browser_search or browser_fetch first.");
+            string format = storedFullPageMediaType == "image/jpeg" ? "JPEG" : "PNG";
+            return new Dictionary<string, object>
+            {
+                { "path", storedFullPagePath }, { "width", storedFullPageWidth }, { "height", storedFullPageHeight },
+                { "sourceWidth", storedFullPageWidth }, { "sourceHeight", storedFullPageHeight },
+                { "bytes", new FileInfo(storedFullPagePath).Length },
+                { "mediaType", storedFullPageMediaType }, { "format", format }, { "zoom", 1.0 },
+                { "fullPage", true }, { "contentOnly", true }, { "captureScope", "full-page-content" },
+                { "captureEngine", storedFullPageEngine }, { "browserNative", true }, { "stitchedByHost", false },
+                { "highlighted", false }, { "selection", selection }, { "defaultLimitPx", SnapshotLimitPx }
+            };
+        }
+
+        private static int TileColumns()
+        {
+            return (storedFullPageWidth + SnapshotLimitPx - 1) / SnapshotLimitPx;
+        }
+
+        private static int TilesRemainingFrom(int x, int y)
+        {
+            if (x < 0 || y < 0 || x >= storedFullPageWidth || y >= storedFullPageHeight) return 0;
+            int cols = TileColumns();
+            int rows = (storedFullPageHeight + SnapshotLimitPx - 1) / SnapshotLimitPx;
+            int index = (y / SnapshotLimitPx) * cols + (x / SnapshotLimitPx);
+            return Math.Max(0, cols * rows - index);
+        }
+
+        private static Dictionary<string, object> NextSliceInfo()
+        {
+            if (nextContinuationX < 0 || nextContinuationY < 0 || nextContinuationX >= storedFullPageWidth || nextContinuationY >= storedFullPageHeight) return null;
+            return new Dictionary<string, object>
+            {
+                { "x", nextContinuationX }, { "y", nextContinuationY },
+                { "width", Math.Min(SnapshotLimitPx, storedFullPageWidth - nextContinuationX) },
+                { "height", Math.Min(SnapshotLimitPx, storedFullPageHeight - nextContinuationY) }
+            };
+        }
+
+        private static void AdvanceContinuationAfter(int x, int y)
+        {
+            int nx = x + SnapshotLimitPx, ny = y;
+            if (nx >= storedFullPageWidth) { nx = 0; ny = y + SnapshotLimitPx; }
+            if (nx >= storedFullPageWidth || ny >= storedFullPageHeight) { nx = -1; ny = -1; }
+            nextContinuationX = nx;
+            nextContinuationY = ny;
+        }
+
+        private static void AddContinuationMetadata(Dictionary<string, object> result)
+        {
+            Dictionary<string, object> next = NextSliceInfo();
+            result["continuationAvailable"] = next != null;
+            result["nextSlice"] = next;
+            result["remainingTiles"] = TilesRemainingFrom(nextContinuationX, nextContinuationY);
+        }
+
+        private static Dictionary<string, object> CaptureBoundedSnapshot(string selection, bool advanceSequence)
+        {
+            if (string.IsNullOrEmpty(storedFullPagePath) || !File.Exists(storedFullPagePath))
+                throw new InvalidOperationException("No saved browser-native full-page screenshot is available. Run browser_search or browser_fetch first.");
+            int w = Math.Min(SnapshotLimitPx, storedFullPageWidth);
+            int h = Math.Min(SnapshotLimitPx, storedFullPageHeight);
+            Dictionary<string, object> result = SaveStoredCrop(new Rectangle(0, 0, w, h), 1.0, "snapshot");
+            result["selection"] = selection;
+            result["snapshot"] = true;
+            result["snapshotMaxPx"] = SnapshotLimitPx;
+            result["snapshotReason"] = "saved-page-exceeds-2048px";
+            result["autoSnapshot"] = selection == "auto-snapshot";
+            result["continuation"] = false;
+            result["truncatedWidth"] = storedFullPageWidth > w;
+            result["truncatedHeight"] = storedFullPageHeight > h;
+            if (advanceSequence) AdvanceContinuationAfter(0, 0);
+            else if (nextContinuationX < 0) result["allPartsAlreadyReturned"] = true;
+            AddContinuationMetadata(result);
+            return result;
+        }
+
+        private static Dictionary<string, object> CaptureContinuation()
+        {
+            if (string.IsNullOrEmpty(storedFullPagePath) || !File.Exists(storedFullPagePath))
+                throw new InvalidOperationException("No saved browser-native full-page screenshot is available. Run browser_search or browser_fetch first.");
+            if (nextContinuationX < 0 || nextContinuationY < 0)
+                throw new InvalidOperationException("No unseen continuation tile remains. The saved page has already been returned in full or all of its tiles have been delivered.");
+            int x = nextContinuationX, y = nextContinuationY;
+            int w = Math.Min(SnapshotLimitPx, storedFullPageWidth - x);
+            int h = Math.Min(SnapshotLimitPx, storedFullPageHeight - y);
+            Dictionary<string, object> result = SaveStoredCrop(new Rectangle(x, y, w, h), 1.0, "continuation");
+            result["selection"] = "continuation";
+            result["snapshot"] = true;
+            result["snapshotMaxPx"] = SnapshotLimitPx;
+            result["snapshotReason"] = "saved-page-exceeds-2048px";
+            result["autoSnapshot"] = false;
+            result["continuation"] = true;
+            result["truncatedWidth"] = storedFullPageWidth > x + w;
+            result["truncatedHeight"] = storedFullPageHeight > y + h;
+            AdvanceContinuationAfter(x, y);
+            AddContinuationMetadata(result);
+            return result;
+        }
+
         private static Dictionary<string, object> View(Dictionary<string, object> req, Dictionary<string, object> res)
         {
             BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
             string scroll = Str(req, "scroll");
             int pages = Int(req, "pages", 1);
-            if (scroll == null && !string.IsNullOrEmpty(storedFullPagePath) && File.Exists(storedFullPagePath))
+            bool wantsFull = Has(req, "full_page") && Convert.ToBoolean(req["full_page"]);
+            bool wantsContinuation = Has(req, "continuation") && Convert.ToBoolean(req["continuation"]);
+            bool storedAvailable = !string.IsNullOrEmpty(storedFullPagePath) && File.Exists(storedFullPagePath);
+            if (scroll != null && (wantsFull || wantsContinuation))
+                throw new ArgumentException("full_page and continuation cannot be combined with scroll; use region and zoom for an explicit crop of the live viewport");
+            if (scroll == null && wantsFull && wantsContinuation)
+                throw new ArgumentException("Pass either full_page:true or continuation:true, not both");
+            if (scroll == null && wantsFull)
+            {
+                if (Has(req, "region") || Has(req, "zoom")) throw new ArgumentException("full_page:true returns the complete saved image unchanged; do not combine it with region or zoom");
+                Dictionary<string, object> whole = StoredFullPageResult("explicit-full");
+                nextContinuationX = -1;
+                nextContinuationY = -1;
+                res["kind"] = "view";
+                res["session"] = SessionInfo(s);
+                res["clipboardUsed"] = false;
+                res["pageScaleFactor"] = DefaultPageScale;
+                res["image"] = whole;
+                res["links"] = Links(s.hwnd);
+                res["results"] = Results(s.hwnd);
+                return res;
+            }
+            if (scroll == null && wantsContinuation)
+            {
+                if (Has(req, "region") || Has(req, "zoom")) throw new ArgumentException("continuation:true returns the next unseen tile at 1:1 pixels; do not combine it with region or zoom");
+                res["kind"] = "view";
+                res["session"] = SessionInfo(s);
+                res["clipboardUsed"] = false;
+                res["pageScaleFactor"] = DefaultPageScale;
+                res["image"] = CaptureContinuation();
+                res["links"] = Links(s.hwnd);
+                res["results"] = Results(s.hwnd);
+                return res;
+            }
+            if (scroll == null && storedAvailable && (Has(req, "region") || Has(req, "zoom")))
             {
                 res["kind"] = "view";
                 res["session"] = SessionInfo(s);
                 res["clipboardUsed"] = false;
                 res["pageScaleFactor"] = DefaultPageScale;
                 res["image"] = CaptureStoredFullPage(req);
+                res["links"] = Links(s.hwnd);
+                res["results"] = Results(s.hwnd);
+                return res;
+            }
+            if (scroll == null && storedAvailable)
+            {
+                // No arguments never returns an oversized page whole. A saved page
+                // within the limit is returned unchanged; a larger one gives only
+                // its first bounded tile. Whole-page reads must be explicit.
+                res["kind"] = "view";
+                res["session"] = SessionInfo(s);
+                res["clipboardUsed"] = false;
+                res["pageScaleFactor"] = DefaultPageScale;
+                if (storedFullPageWidth <= SnapshotLimitPx && storedFullPageHeight <= SnapshotLimitPx)
+                {
+                    Dictionary<string, object> whole = StoredFullPageResult("auto-full");
+                    nextContinuationX = -1;
+                    nextContinuationY = -1;
+                    res["image"] = whole;
+                }
+                else res["image"] = CaptureBoundedSnapshot("auto-snapshot", false);
                 res["links"] = Links(s.hwnd);
                 res["results"] = Results(s.hwnd);
                 return res;
@@ -875,6 +1295,40 @@ namespace BrowserSearch.Host
             return res;
         }
 
+        private static Dictionary<string, object> SaveStoredCrop(Rectangle src, double zoom, string label)
+        {
+            // Rectangular crop and optional pixel enlargement of the browser's
+            // original saved screenshot. No rows are assembled from captures and
+            // the stored original is never modified.
+            int sw = storedFullPageWidth, sh = storedFullPageHeight;
+            int dw = (int)Math.Round(src.Width * zoom), dh = (int)Math.Round(src.Height * zoom);
+            string outPath = Path.Combine(dataDir, "shots", DateTime.UtcNow.Ticks.ToString(Inv) + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + "-" + label + ".png");
+            using (var fs = new FileStream(storedFullPagePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (Image img = Image.FromStream(fs))
+            using (var dst = new Bitmap(dw, dh, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(dst))
+                {
+                    g.Clear(Color.White);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(img, new Rectangle(0, 0, dw, dh), src, GraphicsUnit.Pixel);
+                }
+                dst.Save(outPath, ImageFormat.Png);
+            }
+            return new Dictionary<string, object>
+            {
+                { "path", outPath }, { "width", dw }, { "height", dh }, { "sourceWidth", sw }, { "sourceHeight", sh },
+                { "pageWidth", sw }, { "pageHeight", sh }, { "format", "PNG" },
+                { "regionPixels", new Dictionary<string, object> { { "x", src.X }, { "y", src.Y }, { "width", src.Width }, { "height", src.Height } } },
+                { "zoom", zoom }, { "captureScope", "full-page-content" }, { "mediaType", "image/png" },
+                { "highlighted", false }, { "fullPage", false }, { "croppedFromFullPage", true },
+                { "sourceMediaType", storedFullPageMediaType }, { "sourceFormat", storedFullPageMediaType == "image/jpeg" ? "JPEG" : "PNG" },
+                { "captureEngine", storedFullPageEngine }, { "browserNative", false }, { "derivedFromNativeFullPage", true },
+                { "stitchedByHost", false }
+            };
+        }
+
         private static Dictionary<string, object> CaptureStoredFullPage(Dictionary<string, object> req)
         {
             // Inspection of the browser's saved full-page image: rectangular crop
@@ -897,31 +1351,14 @@ namespace BrowserSearch.Host
                 src = new Rectangle(rx, ry, rw, rh);
             }
             double zoom = Math.Max(1.0, Math.Min(4.0, Dbl(req, "zoom", 1.0)));
-            int dw = (int)Math.Round(src.Width * zoom), dh = (int)Math.Round(src.Height * zoom);
-            string outPath = Path.Combine(dataDir, "shots", DateTime.UtcNow.Ticks.ToString(Inv) + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + "-region.png");
-            using (var fs = new FileStream(storedFullPagePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (Image img = Image.FromStream(fs))
-            using (var dst = new Bitmap(dw, dh, PixelFormat.Format32bppArgb))
-            {
-                using (var g = Graphics.FromImage(dst))
-                {
-                    g.Clear(Color.White);
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                    g.DrawImage(img, new Rectangle(0, 0, dw, dh), src, GraphicsUnit.Pixel);
-                }
-                dst.Save(outPath, ImageFormat.Png);
-            }
-            return new Dictionary<string, object>
-            {
-                { "path", outPath }, { "width", dw }, { "height", dh }, { "sourceWidth", sw }, { "sourceHeight", sh },
-                { "pageWidth", sw }, { "pageHeight", sh },
-                { "regionPixels", new Dictionary<string, object> { { "x", src.X }, { "y", src.Y }, { "width", src.Width }, { "height", src.Height } } },
-                { "zoom", zoom }, { "captureScope", "full-page-content" }, { "mediaType", "image/png" },
-                { "highlighted", false }, { "fullPage", false }, { "croppedFromFullPage", true },
-                { "sourceMediaType", storedFullPageMediaType }, { "captureEngine", storedFullPageEngine },
-                { "browserNative", false }, { "derivedFromNativeFullPage", true }
-            };
+            Dictionary<string, object> result = SaveStoredCrop(src, zoom, "region");
+            result["selection"] = "region";
+            result["snapshot"] = false;
+            result["continuation"] = false;
+            Dictionary<string, object> next = NextSliceInfo();
+            result["continuationAvailable"] = next != null;
+            result["nextSlice"] = next;
+            return result;
         }
 
         private static bool ValidRect(System.Windows.Rect r)
@@ -941,23 +1378,33 @@ namespace BrowserSearch.Host
             if (query.Length > 500) throw new ArgumentException("text is too long (maximum 500 characters)");
             int wanted = Math.Max(1, Math.Min(200, Int(req, "occurrence", 1)));
             BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
-            AutomationElement root = AutomationElement.FromHandle(s.hwnd);
-            var docs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
             AutomationElement doc = null;
-            double bestArea = -1;
-            foreach (AutomationElement d in docs)
+            var docWatch = Stopwatch.StartNew();
+            while (doc == null && docWatch.ElapsedMilliseconds < 1800 && !BudgetExpired())
             {
                 try
                 {
-                    if (d.Current.IsOffscreen) continue;
-                    var r = d.Current.BoundingRectangle;
-                    if (!ValidRect(r)) continue;
-                    double area = r.Width * r.Height;
-                    if (area > bestArea) { bestArea = area; doc = d; }
+                    AutomationElement lookupRoot = AutomationElement.FromHandle(s.hwnd);
+                    var docs = lookupRoot.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                    double bestArea = -1;
+                    foreach (AutomationElement d in docs)
+                    {
+                        try
+                        {
+                            if (d.Current.IsOffscreen) continue;
+                            var r = d.Current.BoundingRectangle;
+                            if (!ValidRect(r)) continue;
+                            double area = r.Width * r.Height;
+                            if (area > bestArea) { bestArea = area; doc = d; }
+                        }
+                        catch { }
+                    }
                 }
-                catch { }
+                catch { doc = null; }
+                if (doc == null) Thread.Sleep(40);
             }
             if (doc == null) throw new InvalidOperationException("No accessible document is open in the browser");
+            AutomationElement root = AutomationElement.FromHandle(s.hwnd);
 
             var all = doc.FindAll(TreeScope.Subtree, Condition.TrueCondition);
             var groups = new List<AutomationElement>[4];
@@ -1238,7 +1685,7 @@ namespace BrowserSearch.Host
             return false;
         }
 
-        private static void CloseBrowser()
+        private static void CloseBrowser(bool force = false)
         {
             BrowserSession s = active;
             active = null;
@@ -1246,6 +1693,11 @@ namespace BrowserSearch.Host
             if (s == null) return;
             try
             {
+                if (force)
+                {
+                    try { using (var p = Process.GetProcessById(s.pid)) { if (!p.HasExited) p.Kill(); } } catch { }
+                    return;
+                }
                 if (Native.IsWindow(s.hwnd))
                 {
                     Native.PostMessage(s.hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);

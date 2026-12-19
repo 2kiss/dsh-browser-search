@@ -1,8 +1,8 @@
 {
   "name": "@local/dsh-browser-search",
-  "version": "0.3.0-alpha.4",
+  "version": "0.3.0-alpha.6",
   "private": true,
-  "description": "Web search and page screenshots for DSH through an installed browser on Windows. Requires one-time user consent.",
+  "description": "Web search and real browser screenshots for DSH on Windows. Whole native screenshots up to 2048px; bounded snapshots with continuation for larger pages. Requires one-time user consent.",
   "type": "module",
   "exports": {
     ".": "./index.js",

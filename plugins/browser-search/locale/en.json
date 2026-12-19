@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Browser Search",
-    "description": "Windows alpha. Search Google and open pages in an installed browser. Firefox and Edge return full-page screenshots made by their own built-in screenshot commands, without stitching. DSH shows each screenshot the model receives. Includes one-time consent and in-page text search.",
+    "description": "Windows alpha. Search Google and open pages in installed Firefox or Microsoft Edge. Returns a whole browser-native screenshot only when it fits within 2048px in both directions; larger pages default to a bounded snapshot with a next-unseen-part command and an explicit whole-page opt-in. No stitching. Includes one-time consent and live in-page text search.",
     "detail": "docs/DETAIL.md"
   }
 }
