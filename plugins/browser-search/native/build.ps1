@@ -1,4 +1,4 @@
-# Builds Browser Search's native Windows host using only components included with Windows/.NET Framework.
+# Compiles the native host with the .NET Framework compiler that ships with Windows.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'

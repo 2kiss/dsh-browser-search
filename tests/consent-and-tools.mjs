@@ -1,12 +1,10 @@
-// Integration test with a mock DSH UI answerer. Uses its own temporary DSH_HOME
-// and never writes the real user's consent file. Requires Windows, installed
-// Firefox and Microsoft Edge, and network access for live pages.
+// Integration test. Runs the registered tools against real Firefox and Edge
+// with a mock consent UI and attachment store, using a temporary DSH_HOME.
+// Needs Windows, both browsers and network access for the live pages.
 //
-// The tests verify automatic capture policy: a whole native screenshot only
-// when it fits within 2048x2048px; otherwise a bounded snapshot tile plus
-// browser_view({continuation:true}) for unseen tiles. Explicit full_page:true
-// is an upfront or saved-page opt-in. Images come from the browsers' own
-// screenshot features: Firefox built-in Screenshot and Edge Web capture.
+// Large pages should return one bounded snapshot by default, continuation
+// should return the remaining tiles, and full_page:true should return the
+// whole screenshot saved by Firefox Screenshot or Edge Web capture.
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
@@ -51,10 +49,9 @@ const ctx = {
 }
 apply(ctx)
 
-// A local fixture checks the width side of the policy and horizontal tiling.
-// Firefox lays the 3000 CSS px box out at 130% and saves a native PNG wider than
-// 2048px. The default must be only the leftmost bounded tile; continuation reads
-// the unseen right side from the same saved original.
+// Local 3000 CSS px wide page. At 130% Firefox saves a PNG wider than 2048 px.
+// The default result should be only the left 2048 px; continuation should
+// return the right side from the same saved file.
 const fixture = createServer((request, response) => {
   response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
   response.end('<!doctype html><meta charset="utf-8"><title>Wide policy fixture</title><style>html,body{margin:0;width:3000px;height:900px;overflow:hidden}body{background:linear-gradient(90deg,#fde68a 0 2048px,#0e7490 2048px)}</style><h1 style="margin:40px">Wide fixture: right cyan part starts at x=2048</h1>')
@@ -72,17 +69,17 @@ assert.deepEqual(tools.get('browser_search').parameters.properties.browser.enum,
 assert.deepEqual(tools.get('browser_fetch').parameters.properties.browser.enum, ['auto', 'firefox', 'edge'])
 assert.equal(tools.get('browser_search').parameters.properties.full_page.default, undefined, 'full-page must not be the default')
 assert.equal(tools.get('browser_fetch').parameters.properties.full_page.default, undefined, 'full-page must not be the default')
-assert.match(tools.get('browser_view').parameters.properties.continuation.description, /next unseen bounded tile/)
-assert.match(tools.get('browser_view').parameters.properties.full_page.description, /Explicit whole-page opt-in/)
+assert.match(tools.get('browser_view').parameters.properties.continuation.description, /next unseen tile from the saved original/)
+assert.match(tools.get('browser_view').parameters.properties.full_page.description, /Return the whole saved original in one attachment/)
 assert.match(ctx.guide.text, /Default capture is automatic/)
 assert.match(ctx.guide.text, /Automatic 2048px policy/)
-assert.match(ctx.guide.text, /NOT the full page/)
+assert.match(ctx.guide.text, /not the full page/)
 assert.match(ctx.guide.text, /browser_view\(\{continuation: true\}\)/)
-assert.match(ctx.guide.text, /Whole page is opt-in, never the default/)
-assert.match(ctx.guide.text, /not recommended for unfamiliar sites where the amount of content is unknown/)
-assert.match(ctx.guide.text, /Firefox Screenshot → Save full page \(PNG\)/)
-assert.match(ctx.guide.text, /Microsoft Edge Web capture → Capture full page \(JPEG\)/)
-assert.match(ctx.guide.text, /never stitches viewport captures/)
+assert.match(ctx.guide.text, /The whole page is opt-in/)
+assert.match(ctx.guide.text, /not recommended for unfamiliar sites whose size is unknown/)
+assert.match(ctx.guide.text, /Firefox Screenshot, Save full page \(PNG\)/)
+assert.match(ctx.guide.text, /Edge Web capture, Capture full page \(JPEG\)/)
+assert.match(ctx.guide.text, /screenshots from an installed browser/)
 assert.equal(ctx.guide.text.toLowerCase().includes(untestedBrowser), false, 'unsupported untested browser must not be mentioned to the model')
 assert.equal(ctx.guide.interpolate, false)
 console.log('REGISTERED', [...tools.keys()].join(', '), 'prompt_chars=', ctx.guide.text.length)
@@ -130,8 +127,8 @@ assert.equal(before.running, null)
 assert.equal(askCalls, 0, 'doctor must not request consent or launch a browser')
 console.log('DOCTOR', before.version, 'installed=', Object.entries(before.browsers).filter(([, value]) => value.installed).map(([key]) => key).join('+'), 'consent_granted=', before.consent.granted, 'policy=', before.defaultCapture, before.snapshotLimitPx)
 
-// Firefox: tall live Google results. The browser saves its native full PNG, but
-// the default response must be only the first bounded snapshot tile.
+// Tall live Google results in Firefox. The browser saves the full PNG, but the
+// default result should be only the top 2048 px.
 const searchStart = Date.now()
 const search = await run('browser_search', { query: "aaii index it's", browser: 'firefox' })
 assert.equal(askCalls, 1, 'consent must be asked exactly once before launch')
@@ -179,14 +176,14 @@ assert.equal(searchBlocks[0].type, 'image')
 assert.equal(searchBlocks[0].attachment.attachmentId, 'att_test_1')
 assert.equal(searchBlocks[1].type, 'text')
 assert.match(searchBlocks[1].text, /^Browser snapshot \(not the full page\): /)
-assert.match(searchBlocks[1].text, /Bounded snapshot, NOT the full page: PNG \d+x2048px/)
-assert.match(searchBlocks[1].text, /exceeds the 2048px limit in height/)
-assert.match(searchBlocks[1].text, /The browser rendered the saved original; the plugin cropped this tile and did not stitch it/)
+assert.match(searchBlocks[1].text, /Bounded snapshot, not the full page: PNG \d+x2048 px/)
+assert.match(searchBlocks[1].text, /over the 2048 px limit in height/)
+assert.match(searchBlocks[1].text, /Source: Firefox's built-in Screenshot command \(Save full page\)/)
 assert.match(searchBlocks[1].text, /Saved source format: PNG/)
 assert.match(searchBlocks[1].text, /browser_view\(\{continuation: true\}\) returns pixels x=0\.\.\d+, y=2048\.\.\d+/)
-assert.match(searchBlocks[1].text, /Whole-page opt-in, not recommended for unfamiliar sites/)
-assert.match(searchBlocks[1].text, /browser_view\(\{full_page: true\}\) returns the whole saved original now/)
-assert.match(searchBlocks[1].text, /after viewing several pages on the same site/)
+assert.match(searchBlocks[1].text, /For the whole page in one image, pass full_page: true/)
+assert.match(searchBlocks[1].text, /call browser_view\(\{full_page: true\}\) to get the whole saved original/)
+assert.match(searchBlocks[1].text, /most useful when you already know the page size/)
 assert.doesNotMatch(searchBlocks[1].text, /^Full-page screenshot/m)
 console.log('SEARCH firefox tall => SNAPSHOT', search.session.title, `shown=${search.image.width}x${search.image.height}`, `page=${search.image.pageWidth}x${search.image.pageHeight}`, `next_y=${search.image.nextSlice.y}`, 'results=', search.results.length, 'sha=', sha(latestSaved().bytes), 'ms=', Date.now() - searchStart)
 
@@ -195,7 +192,7 @@ assert.equal(after.consent.granted, true)
 assert.equal(after.running.browser, 'firefox')
 assert.equal(after.defaultCapture, 'auto')
 
-// Continuation returns only the remaining unseen bottom tile(s), never the top.
+// Drain the remaining tiles. Each one must start directly after the previous.
 const tiles = [{ x: 0, y: 0, width: search.image.width, height: 2048 }]
 let expectedY = 2048
 let lastContinuation
@@ -223,9 +220,9 @@ for (let guard = 0; expectedY < search.image.pageHeight && guard < 12; guard++) 
   assert.equal(latestSaved().bytes.byteLength, tile.image.bytes)
   const tileText = renderText('browser_view', tile)
   assert.match(tileText, /^Browser snapshot continuation \(not the full page\): /)
-  assert.match(tileText, /Bounded snapshot continuation tile, NOT the full page: PNG/)
-  assert.match(tileText, /This is the next unseen tile; earlier tiles are not repeated/)
-  assert.match(tileText, /read from the browser's saved original without a new capture or stitching/i)
+  assert.match(tileText, /Next unseen tile, not the full page: PNG/)
+  assert.match(tileText, /Earlier tiles are not repeated\./)
+  assert.match(tileText, /read at 1:1 from the saved full-page image/)
   expectedY += remainingH
   if (expectedY < search.image.pageHeight) {
     assert.deepEqual(tile.image.nextSlice, { x: 0, y: expectedY, width: tile.image.width, height: Math.min(2048, search.image.pageHeight - expectedY) })
@@ -235,7 +232,7 @@ for (let guard = 0; expectedY < search.image.pageHeight && guard < 12; guard++) 
     assert.equal(tile.image.nextSlice, null)
     assert.equal(tile.image.remainingTiles, 0)
     assert.match(tileText, /End of saved page: this was the final unseen tile/)
-    assert.match(tileText, new RegExp(`All ${tile.image.pageWidth}x${tile.image.pageHeight}px of the saved page have now been returned across the bounded snapshot tiles`))
+    assert.match(tileText, new RegExp(`All ${tile.image.pageWidth}x${tile.image.pageHeight} px of the saved page have now been returned across the tiles`))
   }
   console.log('CONTINUATION firefox', `tile=${tile.image.width}x${tile.image.height}`, `y=${tile.image.regionPixels.y}..${tile.image.regionPixels.y + remainingH - 1}`, 'remaining_after=', tile.image.remainingTiles, 'sha=', sha(latestSaved().bytes))
   tiles.push({ ...tile.image.regionPixels })
@@ -249,7 +246,7 @@ assert.equal(new Set(savedTileHashes).size, savedTileHashes.length, 'each delive
 await assert.rejects(() => run('browser_view', { continuation: true }), /No unseen continuation tile remains/)
 await assert.rejects(() => run('browser_view', { continuation: true, region: { x_percent: 0, y_percent: 0, width_percent: 100, height_percent: 10 } }), /do not combine them with scroll, region or zoom/)
 
-// browser_view region still reads any saved native pixel box at source resolution.
+// A region still reads any pixel box of the saved original.
 const view = await run('browser_view', { region: { x_percent: 5, y_percent: 30, width_percent: 80, height_percent: 20 }, zoom: 1.2 })
 assert.equal(view.kind, 'view')
 assert.equal(view.pageScaleFactor, 1.3)
@@ -270,13 +267,15 @@ assert.equal(view.image.mediaType, 'image/png')
 assert.equal(latestSaved().name, 'browser-view.png')
 assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
 const viewText = renderText('browser_view', view)
-assert.match(viewText, /Region from the browser's saved full-page screenshot: output PNG/)
-assert.match(viewText, /Pixel box on the saved page/)
-assert.match(viewText, /no new capture and no stitching/)
+assert.match(viewText, /Region of the saved full-page screenshot: PNG \d+x\d+ px/)
+assert.match(viewText, /Source pixels: x=\d+, y=\d+, width=\d+, height=\d+/)
+assert.match(viewText, /Cropped from the saved original; no new capture/)
 console.log('VIEW firefox region', `${view.image.width}x${view.image.height}`, 'from_page=', `${view.image.pageWidth}x${view.image.pageHeight}`, 'zoom=', view.image.zoom)
 
-// In-page find uses the live viewport and must leave the saved native original intact.
-const find = await run('browser_find', { text: 'Bullish', occurrence: 1 })
+// browser_find uses the live viewport and must leave the saved original intact.
+// Use a word from the first live result title. Google results change between runs.
+const findText = ((search.results[0]?.title || '').match(/\p{L}{5,}/gu) || []).sort((a, b) => b.length - a.length)[0] || 'Google'
+const find = await run('browser_find', { text: findText, occurrence: 1 })
 assert.equal(askCalls, 1, 'stored consent must not prompt again')
 assert.equal(find.kind, 'find')
 assert.equal(find.match.highlighted, true)
@@ -291,8 +290,8 @@ assert.equal(storedAgain.image.croppedFromFullPage, true)
 assert.equal(storedAgain.image.snapshot, false)
 console.log('FIND firefox', JSON.stringify(find.match).slice(0, 220), 'image_highlighted=', find.image.highlighted, 'stored_page_height=', storedAgain.image.pageHeight)
 
-// Live viewport fallback is explicit. Then a short page returns its whole native
-// PNG automatically because it fits within both 2048px sides.
+// full_page:false gives a live viewport capture. example.com is short enough to
+// come back whole by default.
 const exampleViewport = await run('browser_fetch', { url: 'https://example.org/', browser: 'firefox', full_page: false })
 assert.equal(exampleViewport.kind, 'fetch')
 assert.equal(exampleViewport.image.fullPage, undefined)
@@ -326,11 +325,11 @@ assert.equal(latestSaved().name, 'browser-fetch-fullpage.png')
 assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
 assert.equal(latestSaved().bytes.byteLength, small.image.bytes)
 const smallText = renderText('browser_fetch', small)
-assert.match(smallText, /^Real-browser page: /)
-assert.match(smallText, new RegExp(`Full-page screenshot ${small.image.width}x${small.image.height}px, rendered and saved by Firefox's built-in Screenshot command \\(Save full page\\)`))
-assert.match(smallText, /fits within the 2048px automatic limit in both width and height, so the whole native image is returned by default/)
-assert.match(smallText, /The plugin did not stitch it/)
-assert.doesNotMatch(smallText, /NOT the full page/)
+assert.match(smallText, /^Browser page screenshot: /)
+assert.match(smallText, new RegExp(`Full-page screenshot ${small.image.width}x${small.image.height} px, rendered and saved by Firefox's built-in Screenshot command \\(Save full page\\)`))
+assert.match(smallText, /fits within 2048 px in both width and height, so the whole native image is returned by default/)
+assert.match(smallText, /Page content only, no browser tabs or toolbars/)
+assert.doesNotMatch(smallText, /Bounded snapshot|Next unseen tile/)
 console.log('FETCH firefox short => FULL', small.session.title, `${small.image.width}x${small.image.height}`, small.image.format, 'selection=', small.image.selection, 'ms=', Date.now() - smallStart)
 
 const smallAgain = await run('browser_view', {})
@@ -342,8 +341,8 @@ assert.equal(latestSaved().name, 'browser-view-fullpage.png')
 await assert.rejects(() => run('browser_view', { continuation: true }), /No unseen continuation tile remains/)
 console.log('VIEW firefox saved short whole', `${smallAgain.image.width}x${smallAgain.image.height}`)
 
-// Whole-page opt-in upfront: explicit full_page:true returns the entire native
-// PNG even though it is much taller than 2048px. It is not a snapshot.
+// Explicit whole-page capture: full_page:true returns the full PNG even though
+// it is much taller than 2048 px.
 const wholeStart = Date.now()
 const articleUrl = 'https://en.wikipedia.org/wiki/Web_browser'
 const firefoxWhole = await run('browser_fetch', { url: articleUrl, browser: 'firefox', full_page: true })
@@ -363,13 +362,13 @@ assert.equal(latestSaved().name, 'browser-fetch-fullpage.png')
 assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
 assert.equal(latestSaved().bytes.byteLength, firefoxWhole.image.bytes)
 const ffWholeText = renderText('browser_fetch', firefoxWhole)
-assert.match(ffWholeText, new RegExp(`Full-page screenshot ${firefoxWhole.image.width}x${firefoxWhole.image.height}px`))
-assert.match(ffWholeText, /Returned whole because full_page:true was requested explicitly; this is not a snapshot/)
-assert.match(ffWholeText, /Very tall images may be normalized or downscaled for display/)
-assert.match(ffWholeText, /The plugin did not stitch it/)
+assert.match(ffWholeText, new RegExp(`Full-page screenshot ${firefoxWhole.image.width}x${firefoxWhole.image.height} px`))
+assert.match(ffWholeText, /Returned whole because full_page: true was requested\. This is not a snapshot/)
+assert.match(ffWholeText, /tall images may be scaled down for display/)
+assert.match(ffWholeText, /Saved format: PNG/)
 console.log('FETCH firefox wiki => EXPLICIT FULL', firefoxWhole.session.title, `${firefoxWhole.image.width}x${firefoxWhole.image.height}`, firefoxWhole.image.format, 'bytes=', firefoxWhole.image.bytes, 'ms=', Date.now() - wholeStart)
 
-// With no arguments a saved oversized page must still not come back whole.
+// No-argument view of an oversized saved page returns only the top tile.
 const boundedAgain = await run('browser_view', {})
 assert.equal(boundedAgain.image.fullPage, false)
 assert.equal(boundedAgain.image.snapshot, true)
@@ -382,14 +381,13 @@ assert.equal(latestSaved().name, 'browser-view-snapshot.png')
 const boundedAgainText = renderText('browser_view', boundedAgain)
 assert.match(boundedAgainText, /^Browser snapshot \(not the full page\): /)
 assert.match(boundedAgainText, /No unseen continuation remains/)
-assert.match(boundedAgainText, /already returned earlier in this session/)
+assert.match(boundedAgainText, /were already returned in this session/)
 assert.doesNotMatch(boundedAgainText, /End of saved page: this was the final unseen tile/)
 await assert.rejects(() => run('browser_view', { continuation: true }), /No unseen continuation tile remains/)
 console.log('VIEW firefox oversized no-args => BOUNDED', `${boundedAgain.image.width}x${boundedAgain.image.height}`, 'saved_page=', `${boundedAgain.image.pageWidth}x${boundedAgain.image.pageHeight}`)
 
-// Width policy: Firefox natively saves this 3000 CSS px fixture wider than
-// 2048px. Default shows x=0..2047 only; the single continuation shows the
-// right remainder starting at x=2048 with no repeated columns.
+// Width limit: the saved page is wider than 2048 px. Default shows x=0..2047;
+// the single continuation returns the right side starting at x=2048.
 const wide = await run('browser_fetch', { url: wideFixtureUrl, browser: 'firefox' })
 assert.equal(wide.ok, true)
 assert.equal(wide.session.browser, 'firefox')
@@ -410,8 +408,8 @@ assert.equal(wide.image.remainingTiles, 1)
 assert.equal(latestSaved().name, 'browser-fetch-snapshot.png')
 assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
 const wideText = renderText('browser_fetch', wide)
-assert.match(wideText, /exceeds the 2048px limit in width\./)
-assert.match(wideText, new RegExp(`browser_view\\(\\{continuation: true\\}\\) returns pixels x=2048\\.\\.${wide.image.pageWidth - 1}, y=0\\.\\.${wide.image.pageHeight - 1} \\(${wide.image.pageWidth - 2048}x${wide.image.pageHeight}px\\)`))
+assert.match(wideText, /over the 2048 px limit in width\./)
+assert.match(wideText, new RegExp(`browser_view\\(\\{continuation: true\\}\\) returns pixels x=2048\\.\\.${wide.image.pageWidth - 1}, y=0\\.\\.${wide.image.pageHeight - 1} \\(${wide.image.pageWidth - 2048}x${wide.image.pageHeight} px\\)`))
 console.log('FETCH firefox wide => SNAPSHOT', `${wide.image.width}x${wide.image.height}`, `saved_page=${wide.image.pageWidth}x${wide.image.pageHeight}`, 'next_x=2048', 'remaining=', wide.image.remainingTiles)
 
 const wideContinuation = await run('browser_view', { continuation: true })
@@ -427,14 +425,13 @@ assert.equal(wideContinuation.image.remainingTiles, 0)
 assert.equal(latestSaved().name, 'browser-view-continuation.png')
 assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
 const wideContinuationText = renderText('browser_view', wideContinuation)
-assert.match(wideContinuationText, new RegExp(`Shown pixels: x=2048\\.\\.${wide.image.pageWidth - 1}, y=0\\.\\.${wide.image.pageHeight - 1}\\.`))
+assert.match(wideContinuationText, new RegExp(`Pixels shown: x=2048\\.\\.${wide.image.pageWidth - 1}, y=0\\.\\.${wide.image.pageHeight - 1}\\.`))
 assert.match(wideContinuationText, /End of saved page: this was the final unseen tile/)
 assert.equal(sha(latestSaved().bytes) === sha(savedImages.find((item) => item.name === 'browser-fetch-snapshot.png' && item.bytes.length === wide.image.bytes).bytes), false)
 console.log('CONTINUATION firefox wide', `${wideContinuation.image.width}x${wideContinuation.image.height}`, 'x=2048..' + (wide.image.pageWidth - 1), 'y=0..' + (wide.image.pageHeight - 1), 'sha=', sha(latestSaved().bytes))
 await assert.rejects(() => run('browser_view', { continuation: true }), /No unseen continuation tile remains/)
 
-// Edge: tall Wikipedia article. Edge natively saves JPEG, but the default output
-// is only the bounded PNG snapshot cropped from that saved original.
+// Edge saves JPEG, so the default snapshot is a PNG cropped from that JPEG.
 const edgeStart = Date.now()
 const edge = await run('browser_fetch', { url: articleUrl, browser: 'edge' })
 assert.equal(edge.ok, true)
@@ -467,11 +464,11 @@ assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature), 'Edge default
 assert.equal(latestSaved().bytes.byteLength, edge.image.bytes)
 const edgeText = renderText('browser_fetch', edge)
 assert.match(edgeText, /^Browser snapshot \(not the full page\): /)
-assert.match(edgeText, /Bounded snapshot, NOT the full page: PNG/)
+assert.match(edgeText, /Bounded snapshot, not the full page: PNG/)
 assert.match(edgeText, /Source: Microsoft Edge's built-in Web capture \(Capture full page\)/)
 assert.match(edgeText, /Saved source format: JPEG/)
-assert.match(edgeText, /exceeds the 2048px limit in height/)
-assert.match(edgeText, /plugin cropped this tile and did not stitch it/)
+assert.match(edgeText, /over the 2048 px limit in height/)
+assert.match(edgeText, /cropped at 1:1 from the top-left of the saved full-page image/)
 assert.match(edgeText, /browser_view\(\{continuation: true\}\) returns pixels/)
 console.log('FETCH edge tall => SNAPSHOT', edge.session.title, `shown=${edge.image.width}x${edge.image.height}`, `page=${edge.image.pageWidth}x${edge.image.pageHeight}`, 'source=JPEG output=PNG bytes=', edge.image.bytes, 'ms=', Date.now() - edgeStart)
 
@@ -518,10 +515,10 @@ assert.equal(edgeRegion.image.height, Math.round(edge.image.pageHeight * 0.12))
 assert.equal(edgeRegion.image.mediaType, 'image/png')
 assert.equal(latestSaved().name, 'browser-view.png')
 assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
-assert.match(renderText('browser_view', edgeRegion), /Region from the browser's saved full-page screenshot: output PNG/)
+assert.match(renderText('browser_view', edgeRegion), /Region of the saved full-page screenshot: PNG/)
 console.log('VIEW edge region', `${edgeRegion.image.width}x${edgeRegion.image.height}`, 'from_page=', `${edgeRegion.image.pageWidth}x${edgeRegion.image.pageHeight}`, 'source=JPEG output=PNG')
 
-// Explicit whole saved original after snapshots: native bytes, not re-encoded.
+// full_page:true returns the saved JPEG bytes unchanged.
 const edgeWhole = await run('browser_view', { full_page: true })
 assert.equal(edgeWhole.kind, 'view')
 assert.equal(edgeWhole.image.fullPage, true)
@@ -541,15 +538,15 @@ assert.equal(latestSaved().bytes[1], 0xd8)
 assert.equal(latestSaved().bytes[2], 0xff, 'native Edge file must be a real JPEG')
 assert.equal(latestSaved().bytes.byteLength, edgeWhole.image.bytes)
 const edgeWholeText = renderText('browser_view', edgeWhole)
-assert.match(edgeWholeText, new RegExp(`Full-page screenshot ${edgeWhole.image.width}x${edgeWhole.image.height}px, rendered and saved by Microsoft Edge's built-in Web capture \\(Capture full page\\)`))
-assert.match(edgeWholeText, /Returned whole because full_page:true was requested explicitly; this is not a snapshot/)
+assert.match(edgeWholeText, new RegExp(`Full-page screenshot ${edgeWhole.image.width}x${edgeWhole.image.height} px, rendered and saved by Microsoft Edge's built-in Web capture \\(Capture full page\\)`))
+assert.match(edgeWholeText, /Returned whole because full_page: true was requested\. This is not a snapshot/)
 assert.match(edgeWholeText, /Saved format: JPEG/)
-assert.match(edgeWholeText, /The plugin did not stitch it/)
+assert.match(edgeWholeText, /Page content only, no browser tabs or toolbars/)
 await assert.rejects(() => run('browser_view', { continuation: true }), /No unseen continuation tile remains/)
 console.log('VIEW edge whole saved', `${edgeWhole.image.width}x${edgeWhole.image.height}`, edgeWhole.image.format, 'bytes=', edgeWhole.image.bytes, 'sha=', sha(latestSaved().bytes))
 
-// A second native capture in the same Edge instance checks editor cleanup.
-// Explicit upfront opt-in on browser_search returns the whole native JPEG.
+// Capturing again in the same Edge instance checks that the Web capture editor
+// was closed. The whole-page opt-in is passed to browser_search upfront.
 const edgeAgain = await run('browser_search', { query: 'OpenAI', browser: 'edge', full_page: true })
 assert.equal(edgeAgain.ok, true)
 assert.equal(edgeAgain.kind, 'search')
@@ -566,11 +563,11 @@ assert.ok(edgeAgain.results.length >= 3, 'Edge search should still expose result
 assert.equal(latestSaved().name, 'browser-search-fullpage.jpg')
 assert.equal(latestSaved().bytes[0], 0xff)
 assert.equal(latestSaved().bytes[1], 0xd8)
-assert.match(renderText('browser_search', edgeAgain), /Returned whole because full_page:true was requested explicitly; this is not a snapshot/)
+assert.match(renderText('browser_search', edgeAgain), /Returned whole because full_page: true was requested\. This is not a snapshot/)
 assert.match(renderText('browser_search', edgeAgain), /Saved format: JPEG/)
 console.log('SEARCH edge explicit whole', edgeAgain.session.title, `${edgeAgain.image.width}x${edgeAgain.image.height}`, edgeAgain.image.format, 'results=', edgeAgain.results.length)
 
-// Revocation: deleting the file makes the next call ask again. Here the mock user declines.
+// Deleting consent.json triggers the prompt again. This time the mock user declines.
 rmSync(consentFile)
 answerLabel = 'Отклонить'
 const askBeforeDenial = askCalls

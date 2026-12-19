@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Browser Search",
-    "description": "Windows alpha. Search Google and open pages in installed Firefox or Microsoft Edge. Returns a whole browser-native screenshot only when it fits within 2048px in both directions; larger pages default to a bounded snapshot with a next-unseen-part command and an explicit whole-page opt-in. No stitching. Includes one-time consent and live in-page text search.",
+    "description": "Google search and page screenshots in installed Firefox or Microsoft Edge. Screenshots up to 2048x2048 px are returned whole. Larger pages default to a 2048 px tile with continuation; pass full_page to get the whole page. Includes one-time consent and text search on the live page.",
     "detail": "docs/DETAIL.md"
   }
 }

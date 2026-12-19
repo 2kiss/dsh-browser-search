@@ -1,16 +1,16 @@
-# Local experiments, real browser profiles and captured test data
+# Local test runs, browser profiles and captured pages
 .lab/
 .labcold-*/
 
-# Build and packaging outputs (rebuild with npm pack / native/build.ps1)
+# Build output and packed archives
 dist/
 *.tgz
 node_modules/
 
-# DSH dynamic-program scratch files
+# Scratch files from DSH REPL sessions
 .ptc-repl-*
 
-# OS/editor litter
+# OS and editor files
 .DS_Store
 Thumbs.db
 *.log

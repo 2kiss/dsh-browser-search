@@ -1,15 +1,12 @@
-// Browser Search native host for Windows.
-// Runs an ordinary installed Firefox or Microsoft Edge in a dedicated,
-// non-displayed desktop of the interactive window station. The browser keeps
-// rendering and its normal profile is not incognito. The user's desktop, input
-// queue and clipboard are never written to. The browser window is placed outside
-// every monitor.
-// No extension, CDP/DevTools, injected JavaScript, VM, virtual display driver,
-// external package, page DOM scraping, or synthetic SendInput is used.
-// Full-page images are produced and saved by the installed browsers themselves:
-// Firefox's built-in Screenshot command and Edge's built-in Web capture command.
-// This host only drives their native controls through UI Automation and moves
-// the file the browser saved. It does not assemble images from viewport captures.
+// Browser Search native host.
+// Starts an installed Firefox or Microsoft Edge on a hidden desktop inside the
+// interactive window station, with a temporary profile and the window placed
+// outside the monitor area. The user's desktop, input queue and clipboard are
+// left alone.
+// Full-page images come from the browsers' own commands: Firefox Screenshot and
+// Edge Web capture. This host only drives their controls through UI Automation
+// and moves the saved file. No CDP, extensions, injected scripts or viewport
+// stitching are involved.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -74,10 +71,8 @@ namespace BrowserSearch.Host
     {
         private const string Version = "0.3.0-alpha.6";
         private const int SnapshotLimitPx = 2048;
-        // Successful warm calls take roughly 0.1-3.6 s on the reference machine.
-        // This guard bounds the rare stalled native action so a tool call cannot
-        // wait for minutes. A small margin is reserved for serialization and
-        // attachment delivery so the end-to-end tool call stays within 5 s.
+        // Keep one native request under 5 s, with a little room left for
+        // serialization and delivering the attachment.
         private const int RequestBudgetMs = 4950;
         private const double DefaultPageScale = 1.30;
         private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CLOSE = 0x0010;
@@ -88,8 +83,8 @@ namespace BrowserSearch.Host
         private static BrowserSession active;
         private static string storedFullPagePath, storedFullPageEngine, storedFullPageMediaType;
         private static int storedFullPageWidth, storedFullPageHeight;
-        // Top-left pixel of the next automatically offered tile, or -1 when every
-        // tile has been returned. Tiles are delivered row by row, top to bottom.
+        // Top-left pixel of the next tile to return, or -1 when none is left.
+        // Tiles go left to right, then top to bottom.
         private static int nextContinuationX = -1, nextContinuationY = -1;
         private static readonly Stopwatch RequestTimer = new Stopwatch();
         private static readonly List<string> TimingMarks = new List<string>();
@@ -120,7 +115,7 @@ namespace BrowserSearch.Host
             Console.InputEncoding = Encoding.UTF8;
             string error = null;
             int result = 0;
-            // SetThreadDesktop requires a thread without pre-existing GUI objects.
+            // SetThreadDesktop rejects a thread that already has GUI objects.
             var worker = new Thread(delegate()
             {
                 try { Run(args); }
@@ -275,28 +270,25 @@ namespace BrowserSearch.Host
                 "user_pref(\"intl.accept_languages\", \"en-US,en\");",
                 "user_pref(\"widget.windows.window_occlusion_tracking.enabled\", false);",
                 "user_pref(\"layout.css.devPixelsPerPx\", \"1.30\");",
-                // Firefox's own automation opt-out for the first-run terms-of-use
-                // spotlight. Without it a new private profile can sit on a welcome
-                // overlay for several seconds before the toolbar is available.
+                // Skip the first-run terms-of-use spotlight. A fresh profile
+                // otherwise sits on it for a few seconds before the toolbar loads.
                 "user_pref(\"browser.preonboarding.enabled\", false);",
                 "user_pref(\"termsofuse.bypassNotification\", true);"
             }) sb.AppendLine(line);
 
-            // The dedicated profile saves built-in Screenshot output only inside this
-            // host's temporary folder. Firefox creates the final directory itself.
+            // Keep Screenshot downloads in the host's temporary folder.
             sb.AppendLine("user_pref(\"browser.download.useDownloadDir\", true);");
-            // Saving the built-in Screenshot through Download must not pop open
-            // Firefox's Downloads panel. If it stays open, the next posted Enter
-            // in the address bar triggers the Windows default error beep.
-            // Firefox opens the panel once even with alwaysOpenPanel=false while
-            // panel.shown is false, so mark that first-run onboarding as done.
+            // Saving from Screenshot must not leave the Downloads panel open:
+            // the next posted Enter in the address bar would beep. Firefox shows
+            // the panel once even with alwaysOpenPanel=false until panel.shown
+            // is true, so mark that onboarding as done.
             sb.AppendLine("user_pref(\"browser.download.alwaysOpenPanel\", false);");
             sb.AppendLine("user_pref(\"browser.download.panel.shown\", true);");
             sb.AppendLine("user_pref(\"browser.screenshots.folderList\", 2);");
             sb.AppendLine("user_pref(\"browser.screenshots.dir\", " + Json.Serialize(Path.Combine(dataDir, "shots", "firefox-native")) + ");");
 
-            // Current Firefox keeps Screenshot in the toolbar customization palette.
-            // Put its ordinary toolbar button after the address bar in this profile.
+            // Screenshot sits in the toolbar palette by default. Place the
+            // ordinary button right after the address bar in this profile.
             var state = new Dictionary<string, object>
             {
                 { "placements", new Dictionary<string, object>
@@ -322,8 +314,8 @@ namespace BrowserSearch.Host
 
         private static void WriteEdgeProfile(string profile)
         {
-            // Edge's native Web capture saves a JPEG download. Keep that download in
-            // the host's temporary folder instead of the user's Downloads folder.
+            // Web capture saves a JPEG download. Send it to the host's temporary
+            // folder, not to the user's Downloads folder.
             string defaultDir = Path.Combine(profile, "Default");
             string outputDir = Path.Combine(dataDir, "shots", "edge-native");
             Directory.CreateDirectory(defaultDir);
@@ -566,11 +558,10 @@ namespace BrowserSearch.Host
             string requested = Str(req, "browser");
             bool reused = CanReuseActive(requested);
             string targetBrowser = reused ? active.browser : (requested == "firefox" || requested == "edge" ? requested : (FindExe("firefox") != null ? "firefox" : "edge"));
-            // A cold call launches straight at the results URL, so startup overlaps
-            // navigation. A warm call enters the same URL through the address bar.
-            // Edge's native Web capture renders the lighter Google Web-results view
-            // consistently inside the latency budget; Firefox keeps its normal
-            // Google results layout and search entry behavior.
+            // A cold call opens the results URL directly, so startup overlaps with
+            // navigation. A warm call types the URL into the address bar. Edge gets
+            // the lighter web-results view (udm=14), which fits the request budget;
+            // Firefox uses the normal Google results page.
             string searchUrl = "https://www.google.com/search?q=" + Uri.EscapeDataString(query);
             if (targetBrowser == "edge") searchUrl += "&udm=14&hl=en";
             BrowserSession s = EnsureBrowser(requested, searchUrl);
@@ -582,10 +573,9 @@ namespace BrowserSearch.Host
             }
             WaitForTitle(s, t => t.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0, 0, 10000);
             MarkTiming("waitTitle");
-            // Google updates its title before its results and scripts settle. A
-            // native Firefox full-page render requested during that window can
-            // stall; Edge can also start a slow native render before the live
-            // results settle. Let both live results layouts finish first.
+            // Google sets the title before results and scripts finish. Starting a
+            // native capture too early can stall Firefox or slow Edge down, so
+            // wait for the live results to settle.
             BudgetSleep(2200);
             MarkTiming("searchSettle");
             Dictionary<string, object> described = Describe(s, req, res, "search");
@@ -658,9 +648,8 @@ namespace BrowserSearch.Host
                     MarkTiming("capture");
                     if (!explicitFull && (storedFullPageWidth > SnapshotLimitPx || storedFullPageHeight > SnapshotLimitPx))
                     {
-                        // Large pages never return their whole native raster by
-                        // default. Only the first bounded tile is shown; the rest
-                        // stays in the original browser-saved file for continuation.
+                        // Oversized pages return only the first bounded tile by
+                        // default. The rest stays in the saved file for continuation.
                         res["image"] = CaptureBoundedSnapshot("auto-snapshot", true);
                     }
                     else
@@ -796,9 +785,9 @@ namespace BrowserSearch.Host
                 }
                 catch { }
             }
-            // The ready preview renders four moz-buttons on one toolbar row: Retry,
-            // Cancel, Copy and Download. Pick the rightmost button in a row of at
-            // least three equally tall native buttons. This does not depend on UI language.
+            // The ready preview has four moz-button controls in one row: Retry,
+            // Cancel, Copy and Download. Download is the rightmost button among
+            // at least three buttons of equal height, so this works in any UI language.
             AutomationElement best = null;
             System.Windows.Rect bestRect = new System.Windows.Rect();
             foreach (var row in rows)
@@ -962,8 +951,8 @@ namespace BrowserSearch.Host
             }
             catch (Exception ex)
             {
-                // An interrupted native capture can leave its editor open. Reset the
-                // private browser instance so the next tool call starts cleanly.
+                // A failed capture can leave an editor or dialog open. Close this
+                // browser instance so the next call starts fresh.
                 CloseBrowser(BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs - 350);
                 throw new InvalidOperationException("The browser's native full-page screenshot failed: " + ex.Message + (asyncUiaError != null ? " Background UI action: " + asyncUiaError : ""), ex);
             }
@@ -1228,9 +1217,9 @@ namespace BrowserSearch.Host
             }
             if (scroll == null && storedAvailable)
             {
-                // No arguments never returns an oversized page whole. A saved page
-                // within the limit is returned unchanged; a larger one gives only
-                // its first bounded tile. Whole-page reads must be explicit.
+                // With no arguments a page within the limit is returned unchanged,
+                // and a larger one gives only the top tile. The whole original is
+                // available only through full_page:true.
                 res["kind"] = "view";
                 res["session"] = SessionInfo(s);
                 res["clipboardUsed"] = false;
@@ -1271,7 +1260,7 @@ namespace BrowserSearch.Host
                 }
                 if (!usedUia)
                 {
-                    // Firefox does not publish ScrollPattern. Move real focus to the document and post native navigation keys.
+                    // Firefox has no ScrollPattern. Focus the document and post navigation keys instead.
                     if (doc != null) { try { doc.SetFocus(); } catch { } }
                     int vk;
                     if (scroll == "top") { Press(s.hwnd, 0x24); }
@@ -1297,9 +1286,8 @@ namespace BrowserSearch.Host
 
         private static Dictionary<string, object> SaveStoredCrop(Rectangle src, double zoom, string label)
         {
-            // Rectangular crop and optional pixel enlargement of the browser's
-            // original saved screenshot. No rows are assembled from captures and
-            // the stored original is never modified.
+            // Crop the saved original, optionally enlarging the crop. The source
+            // file is opened read-only; nothing is captured again.
             int sw = storedFullPageWidth, sh = storedFullPageHeight;
             int dw = (int)Math.Round(src.Width * zoom), dh = (int)Math.Round(src.Height * zoom);
             string outPath = Path.Combine(dataDir, "shots", DateTime.UtcNow.Ticks.ToString(Inv) + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + "-" + label + ".png");
@@ -1331,9 +1319,7 @@ namespace BrowserSearch.Host
 
         private static Dictionary<string, object> CaptureStoredFullPage(Dictionary<string, object> req)
         {
-            // Inspection of the browser's saved full-page image: rectangular crop
-            // and optional pixel enlargement only. No rows are assembled from
-            // scrolled captures and the stored original is never overwritten.
+            // Read a region of the saved full-page image. The original is not modified.
             int sw = storedFullPageWidth, sh = storedFullPageHeight;
             Rectangle src = new Rectangle(0, 0, sw, sh);
             if (Has(req, "region"))
