@@ -1,90 +1,129 @@
-# Browser Search для DSH
+# Browser Search for DSH
 
-Плагин для DeepSeek Harness на Windows. Открывает Google или указанный адрес в установленном Firefox либо Microsoft Edge и возвращает модели скриншоты и результаты поиска. Браузер работает на отдельном скрытом рабочем столе со своим временным профилем, так что фокус и буфер обмена пользователя остаются на месте.
+Google search and page screenshots for DeepSeek Harness on Windows, in installed Firefox or Microsoft Edge.
 
-Версия исходников: `0.3.0-alpha.6`. Нужны Windows, DSH `0.3.0-rc.4` или новее и установленный Firefox либо Edge.
+Browser Search opens Google or a given address in an installed Firefox or Microsoft Edge and returns screenshots and search results to the model. The browser runs on a separate hidden Windows desktop with a temporary profile, so the user's focus and clipboard stay untouched.
 
-## Размер снимка
+Source version: `0.3.0-alpha.6`. Requirements: Windows, DSH `0.3.0-rc.4` or newer, and Firefox and/or Microsoft Edge installed. Russian translation: [README.ru.md](README.ru.md).
 
-`browser_search` и `browser_fetch` просят браузер сам сохранить полный снимок страницы. Что вернётся, зависит от размеров этого файла.
+## Table of Contents
 
-- Если ширина и высота не больше 2048 px, возвращается весь файл: PNG из Firefox или JPEG из Edge.
-- Если хотя бы одна сторона больше 2048 px, по умолчанию возвращается один фрагмент: PNG до 2048x2048 px, вырезанный из левого верхнего угла с точностью 1:1. Первая строка ответа: `Browser snapshot (not the full page)`. Дальше указаны размеры всей страницы, диапазон показанных пикселей и команда для продолжения.
-- Если передан `full_page: true`, возвращается вся сохранённая страница одним изображением, даже когда она больше 2048 px.
+- [Security](#security)
+- [Install](#install)
+- [Usage](#usage)
+- [How capture works](#how-capture-works)
+- [Limitations](#limitations)
+- [Development](#development)
+- [Contributing](#contributing)
+- [License](#license)
 
-Оригинал лежит во временной папке, пока открыт этот браузер. Фрагменты и области вырезаются из него, а не собираются из нескольких снимков экрана.
+## Security
 
-### Продолжение
+The first browser call shows a DSH consent card. The browser does not start without the Allow choice, and a subagent cannot grant consent. The decision is stored in `%DSH_HOME%\browser-search\consent.json`; deleting that file revokes it. A refusal writes nothing. The current consent card text is in Russian.
+
+The browser uses its own temporary profile without the user's sign-ins, history or extensions. It runs on a non-displayed desktop inside `WinSta0` and does not use the user's desktop focus or clipboard. When the plugin is disabled or DSH closes, the host and browser stop and the temporary folder is removed. The model sees screenshots of the pages that were opened. Report vulnerabilities as described in [SECURITY.md](https://github.com/2kiss/dsh-browser-search/blob/main/SECURITY.md).
+
+## Install
+
+The package includes the prebuilt `native/BrowserSearchHost.exe`; users do not need a C# compiler. Published archives are on the [Releases](https://github.com/2kiss/dsh-browser-search/releases) page. The latest published prerelease, `v0.3.0-alpha.4`, predates the bounded snapshots described here. Current `main` is `0.3.0-alpha.6`. To package the current source, run this in the repository:
+
+```powershell
+Set-Location plugins/browser-search
+npm pack
+```
+
+Then install the resulting `.tgz`:
+
+1. In DSH Desktop open Plugins, then Installed, then Add plugin.
+2. Enter the absolute path to the `.tgz` or a release asset URL and confirm Install.
+3. Keep Browser Search enabled and start a normal root-session chat. For example: "Открой https://example.com и покажи страницу."
+4. On the first browser call choose Allow in the consent card. The first launch can take a few tens of seconds.
+
+## Usage
+
+### Default capture and the 2048 px limit
+
+`browser_search` and `browser_fetch` ask the browser to save its own full-page screenshot. The result depends on the size of that file:
+
+- If width and height are at most 2048 px, the whole file is returned: PNG from Firefox or JPEG from Edge.
+- If either side is larger than 2048 px, the default result is one tile: a PNG of at most 2048x2048 px cut from the top-left corner at 1:1 pixels. Its first line is `Browser snapshot (not the full page)`. The text then gives the full page size, the pixel range shown and the command for the next part.
+- With `full_page: true`, the whole saved page is returned in one image, even if it is larger than 2048 px.
+
+The saved original stays in the temporary folder while this browser session is open. Tiles and regions are cut from that file; they are not assembled from separate viewport screenshots.
+
+```js
+browser_search({ query: "web browser standards" })
+browser_fetch({ url: "https://example.com/" })
+```
+
+### Continuation
 
 ```js
 browser_view({ continuation: true })
 ```
 
-Каждый вызов возвращает следующий ещё не показанный фрагмент того же файла, до 2048x2048 px. Порядок построчный: слева направо, затем следующий ряд. Повторных фрагментов нет, заново страницу браузер не снимает. После последнего фрагмента ответ говорит, что сохранённая страница выдана целиком. Если все фрагменты уже показаны, вызов вернёт ошибку. Последний фрагмент может быть меньше 2048 px.
+Each call returns the next unseen tile of the same saved page, up to 2048x2048 px. Tiles are ordered left to right, then top to bottom. Earlier tiles are not repeated and the browser does not capture the page again. After the last tile the result says that the saved page has been delivered in full. Calling `continuation` again returns an error. The final tile may be smaller than 2048 px.
 
-### Вся страница
+### Whole-page capture
 
 ```js
-browser_search({ query: "...", full_page: true })
-browser_fetch({ url: "https://...", full_page: true })
+browser_search({ query: "web browser", full_page: true })
+browser_fetch({ url: "https://en.wikipedia.org/wiki/Web_browser", full_page: true })
 browser_view({ full_page: true })
 ```
 
-С `full_page: true` поиск или переход сразу просит у браузера полный снимок. После ограниченного фрагмента `browser_view({ full_page: true })` возвращает весь сохранённый оригинал, включая уже показанные части, и очищает очередь продолжения. Высокая картинка может быть большой, а DSH иногда уменьшает её для показа. Лучше запрашивать её, когда размер страницы уже известен. `full_page: false` делает снимок видимой области вместе с рамкой окна.
+With `full_page: true`, search or fetch requests the whole native capture upfront. After a bounded snapshot, `browser_view({ full_page: true })` returns the whole saved original, including parts already shown, and clears the continuation queue. A tall image can be large, and DSH may scale it down for display. It is best requested when the page size is already known. `full_page: false` requests a viewport screenshot with the browser window frame.
 
-`browser_view({})` без аргументов вернёт страницу целиком только если она укладывается в 2048 px. Для большой страницы это будет только верхний фрагмент. Параметр `region` (`x_percent`, `y_percent`, `width_percent`, `height_percent`) задаёт любой прямоугольник сохранённого изображения, `zoom` от 1 до 4 увеличивает его существующие пиксели. `scroll` и `pages` двигают живую видимую область.
+`browser_view({})` without arguments returns the saved page whole only if it fits within 2048 px. For a larger page it returns only the top tile. The `region` parameter (`x_percent`, `y_percent`, `width_percent`, `height_percent`) selects any rectangle of the saved image; `zoom` from 1 to 4 enlarges its existing pixels. `scroll` and `pages` move the live viewport.
 
-## Инструменты
+### Tools
 
-| Инструмент | Что делает |
+| Tool | Purpose |
 | --- | --- |
-| `browser_search` | Ищет в Google через установленный Firefox или Edge. Возвращает скриншот и нумерованные результаты из дерева доступности браузера, в том числе ниже видимой области. |
-| `browser_fetch` | Открывает абсолютный http(s)-адрес или результат из последнего поиска по его номеру. |
-| `browser_view` | Продолжает фрагмент, возвращает весь сохранённый оригинал, вырезает область с увеличением или прокручивает живую страницу. Кадры с прокруткой приходят вместе с рамкой окна. |
-| `browser_find` | Ищет текст на живой странице, прокручивает к совпадению и обводит его янтарной рамкой на снимке видимой области. Сохранённый полный снимок не меняется. |
-| `browser_search_doctor` | Показывает версию хоста, установленные браузеры, правило захвата и состояние согласия. Браузер не запускает, согласие не запрашивает, ввод не отправляет. |
+| `browser_search` | Searches Google in installed Firefox or Edge. Returns a screenshot and numbered results from the browser accessibility tree, including results below the visible area. |
+| `browser_fetch` | Opens an absolute http(s) URL or a numbered result from the latest search. |
+| `browser_view` | Continues a snapshot, returns the whole saved original, crops a region with optional zoom, or scrolls the live viewport. |
+| `browser_find` | Finds text on the live page, scrolls to the match and outlines it in amber on a viewport screenshot. The saved full-page original is not changed. |
+| `browser_search_doctor` | Reports the host version, installed browsers, capture policy and consent state. It does not launch a browser, ask for consent or send input. |
 
-Без явного выбора плагин продолжает работать в текущем браузере. При первом запуске он берёт Firefox, если тот установлен, иначе Microsoft Edge. Поддерживается только Windows.
+Without an explicit browser choice, the plugin keeps the current browser. On first launch it uses Firefox if installed, otherwise Microsoft Edge. Only Windows is supported.
 
-## Сборка снимка
+## How capture works
 
-Полный снимок делает сам браузер:
+The full-page screenshot is made by the browser itself:
 
-- Firefox: встроенная команда Screenshot, затем Save full page и Download. Получается PNG.
-- Microsoft Edge: Settings and more, Screenshot, Capture full page, затем Save. Получается JPEG.
+- Firefox uses its built-in Screenshot command: Screenshot, then Save full page, then Download. The result is PNG.
+- Microsoft Edge uses Settings and more, then Screenshot, then Capture full page, then Save. The result is JPEG.
 
-Нативный хост плагина нажимает эти элементы через UI Automation, ждёт, пока файл допишется, и проверяет его формат и размеры. Затем файл переносится во временную папку без перекодирования. Фрагменты, области и увеличенные области рисуются уже из этого файла.
+The native host operates these controls through Windows UI Automation, waits for the file to finish writing and checks its format and dimensions. The file is then moved into the temporary folder without re-encoding. Tiles, regions and zoomed regions are drawn from that saved file. Nothing is stitched from viewport screenshots.
 
-Склейки снимков видимой области нет. Плагин не использует CDP или DevTools, расширения, внедрённые скрипты страницы, headless-режим, виртуальные машины, виртуальные дисплеи и общий буфер обмена.
+The plugin does not use CDP or DevTools, extensions, injected page scripts, headless mode, virtual machines, virtual display drivers or the clipboard.
 
-У самих браузеров есть ограничения на очень большие страницы. На локальной странице шириной 3000 CSS px при масштабе 130% Firefox сохранил PNG 3913x1173 во всю ширину, а Edge сохранил JPEG шириной только 1277 px, по ширине видимой области. Плагин работает с тем файлом, который получился у браузера.
+## Limitations
 
-## Установка
+Browsers impose their own limits on very large pages. In a local 3000 CSS px wide fixture at 130% scale, Firefox saved a 3913x1173 PNG across the full width, while Edge saved a JPEG only 1277 px wide, the visual viewport width. The plugin works with the file the browser actually produced.
 
-Нужны Windows, DSH `0.3.0-rc.4` или новее, установленный Firefox и/или Microsoft Edge. В пакете уже есть готовый `native/BrowserSearchHost.exe`, собирать его пользователю не нужно.
+Tall originals may be scaled down by DSH when displayed as one attachment; the saved file stays available for source-pixel reads through `browser_view`. Page markup and search results change over time, and the plugin does not bypass captchas, paywalls, sign-in prompts or other anti-bot measures. Only installed Firefox and Microsoft Edge are supported and tested.
 
-Опубликованные архивы лежат в разделе [Releases](https://github.com/2kiss/dsh-browser-search/releases). Последний опубликованный пререлиз `v0.3.0-alpha.4` вышел до появления ограниченных фрагментов, описанных здесь. Текущая версия в `main` это `0.3.0-alpha.6`. Чтобы собрать её самостоятельно, выполните `npm pack` в каталоге `plugins/browser-search` и возьмите полученный `.tgz`.
+## Development
 
-1. В DSH откройте Plugins, затем Installed, затем Add plugin.
-2. Укажите абсолютный путь к `.tgz` или ссылку на архив из релиза и подтвердите установку.
-3. Оставьте Browser Search включённым и начните обычный чат в root-сессии. Например, спросите: "Открой https://example.com и покажи страницу."
-4. При первом обращении к браузеру появится карточка согласия. Выберите "Разрешить". Первый запуск браузера может занять несколько десятков секунд.
-
-Согласие запрашивается один раз и хранится в `%DSH_HOME%\browser-search\consent.json`. Удаление файла отзывает разрешение, отказ ничего не записывает. Субагент согласие выдать не может, вызов должен идти из root-сессии.
-
-Браузер использует отдельный временный профиль без входов, истории и расширений пользователя. Он запускается на неотображаемом рабочем столе внутри `WinSta0`, фокус и буфер обмена пользователя не используются. При отключении плагина или закрытии DSH браузер закрывается, временные профили и снимки удаляются. Модель видит только скриншоты, которые вернули инструменты.
-
-## Сборка и тест
+The native host is a single C# file built with the .NET Framework 4.x compiler included with Windows. The DSH side is plain ESM and needs no runtime dependencies. Disable the plugin before rebuilding, because Windows locks a loaded executable.
 
 ```powershell
-# Перед пересборкой плагин лучше отключить: Windows держит загруженный EXE, и компилятор не сможет его перезаписать.
 powershell -NoProfile -ExecutionPolicy Bypass -File plugins/browser-search/native/build.ps1
 
+node tests/client-model.mjs
 node tests/consent-and-tools.mjs
 ```
 
-Нативный хост состоит из одного файла C# и собирается компилятором .NET Framework 4.x из состава Windows. Часть для DSH написана на обычном ESM и не требует зависимостей во время работы.
+`tests/client-model.mjs` contains fast checks of the client view and needs no browsers or GUI. `tests/consent-and-tools.mjs` is an integration test with real Firefox and Edge. It needs Windows, both browsers and network access. It uses a temporary `DSH_HOME`, a mock consent card and a mock attachment store, and does not touch the real user consent file. It covers granting, refusing and revoking consent, the automatic size limit, continuation, region and zoom reads, text search on a live page and explicit full-page captures. The pages are live, so results depend on Google and Wikipedia markup and on network availability.
 
-Интеграционный тест запускает настоящие Firefox и Edge, поэтому ему нужны Windows, оба установленных браузера и доступ в сеть. Он работает с временным `DSH_HOME`, подменённой карточкой согласия и подменённым хранилищем вложений и не трогает настоящее согласие пользователя. Проверяются выдача, отказ и отзыв согласия, автоматическое ограничение размера, продолжение, чтение области с увеличением, поиск текста на живой странице и явный полный снимок. Страницы в тесте живые, так что результат зависит от разметки Google и Wikipedia и от доступности сети.
+Implementation notes: [docs/DETAIL.md](docs/DETAIL.md) (Russian: [docs/DETAIL.ru.md](docs/DETAIL.ru.md)).
 
-Технические подробности: [docs/DETAIL.md](docs/DETAIL.md). Лицензия MIT.
+## Contributing
+
+Questions and bug reports belong in [GitHub Issues](https://github.com/2kiss/dsh-browser-search/issues). Pull requests are accepted against `main`. Read [CONTRIBUTING.md](https://github.com/2kiss/dsh-browser-search/blob/main/CONTRIBUTING.md) for reporting requirements, development setup and the checks a change should pass. Participation is covered by [CODE_OF_CONDUCT.md](https://github.com/2kiss/dsh-browser-search/blob/main/CODE_OF_CONDUCT.md). Report security problems privately as described in [SECURITY.md](https://github.com/2kiss/dsh-browser-search/blob/main/SECURITY.md).
+
+## License
+
+MIT. Copyright (c) 2026 2kiss. See [LICENSE](https://github.com/2kiss/dsh-browser-search/blob/main/LICENSE) for the full text.

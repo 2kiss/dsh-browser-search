@@ -25,11 +25,12 @@ window.__ModuleLoader__.load({
         'summary.savedShot': 'Saved screenshot',
         'summary.nextTile': 'Next unseen tile',
         'summary.finalTile': 'Final unseen tile',
+        'summary.repeatedPreview': 'Repeated top preview',
         'summary.wholeSaved': 'Whole saved page',
-        'summary.fragment': 'Fragment {{width}} × {{height}}',
+        'summary.fragment': 'Region {width} × {height}',
         'summary.region': 'Region of the saved page',
-        'summary.zoom': 'Zoom {{zoom}}×',
-        'summary.result': 'Result {{number}}',
+        'summary.zoom': 'Zoom {zoom}×',
+        'summary.result': 'Result {number}',
         'summary.scroll.top': 'To the top of the page',
         'summary.scroll.bottom': 'To the bottom of the page',
         'summary.scroll.up': 'Scroll up',
@@ -41,17 +42,17 @@ window.__ModuleLoader__.load({
         'badge.region': 'Region of the saved page',
         'badge.live': 'Live viewport',
         'badge.find': 'Live page',
-        'detail.showsY': 'Shows y={{from}}–{{to}} of {{height}} px.',
-        'detail.showsX': 'Shows x={{from}}–{{to}} of {{width}} px.',
-        'detail.showsXY': 'Shows x={{xFrom}}–{{xTo}}, y={{yFrom}}–{{yTo}} of a {{width}} × {{height}} px page.',
+        'detail.showsY': 'Shows y={from}–{to} of {height} px.',
+        'detail.showsX': 'Shows x={from}–{to} of {width} px.',
+        'detail.showsXY': 'Shows x={xFrom}–{xTo}, y={yFrom}–{yTo} of a {width} × {height} px page.',
         'detail.allReturned': 'The other parts were already shown.',
-        'detail.region': 'From the saved page · {{width}} × {{height}} px',
+        'detail.region': 'Page {width} × {height} px',
         'detail.regionGeneric': 'Crop from the saved full-page screenshot',
-        'detail.zoom': 'zoom {{zoom}}×',
-        'detail.findHighlighted': 'Occurrence {{occurrence}} of {{total}} · outlined on the live page.',
-        'detail.findPlain': 'Occurrence {{occurrence}} of {{total}} · no visible outline could be placed.',
+        'detail.zoom': 'zoom {zoom}×',
+        'detail.findHighlighted': 'Occurrence {occurrence} of {total} · outlined on the live page.',
+        'detail.findPlain': 'Occurrence {occurrence} of {total} · no visible outline was drawn.',
         'detail.withFrame': 'Includes the browser window frame.',
-        'results': 'Results: {{count}}',
+        'results': 'Results: {count}',
         'open': 'Open screenshot in viewer',
         'loading': 'Loading screenshot…',
         'unavailable': 'Screenshot could not be loaded',
@@ -76,11 +77,12 @@ window.__ModuleLoader__.load({
         'summary.savedShot': 'Сохранённый снимок',
         'summary.nextTile': 'Следующий фрагмент',
         'summary.finalTile': 'Последний фрагмент',
+        'summary.repeatedPreview': 'Повтор верхнего фрагмента',
         'summary.wholeSaved': 'Вся сохранённая страница',
-        'summary.fragment': 'Фрагмент {{width}} × {{height}}',
-        'summary.region': 'Фрагмент сохранённой страницы',
-        'summary.zoom': 'Масштаб {{zoom}}×',
-        'summary.result': 'Результат {{number}}',
+        'summary.fragment': 'Область {width} × {height}',
+        'summary.region': 'Область сохранённой страницы',
+        'summary.zoom': 'Масштаб {zoom}×',
+        'summary.result': 'Результат {number}',
         'summary.scroll.top': 'К началу страницы',
         'summary.scroll.bottom': 'В конец страницы',
         'summary.scroll.up': 'Прокрутить вверх',
@@ -89,20 +91,20 @@ window.__ModuleLoader__.load({
         'badge.nextTile': 'Следующий фрагмент · не вся страница',
         'badge.finalTile': 'Последний оставшийся фрагмент · не вся страница',
         'badge.whole': 'Вся страница',
-        'badge.region': 'Фрагмент сохранённой страницы',
-        'badge.live': 'Текущий экран',
-        'badge.find': 'Живая страница',
-        'detail.showsY': 'Показано y={{from}}–{{to}} из {{height}} px.',
-        'detail.showsX': 'Показано x={{from}}–{{to}} из {{width}} px.',
-        'detail.showsXY': 'Показано x={{xFrom}}–{{xTo}}, y={{yFrom}}–{{yTo}} страницы {{width}} × {{height}} px.',
+        'badge.region': 'Область сохранённой страницы',
+        'badge.live': 'Видимая область',
+        'badge.find': 'Текущая страница',
+        'detail.showsY': 'Показано y={from}–{to} из {height} px.',
+        'detail.showsX': 'Показано x={from}–{to} из {width} px.',
+        'detail.showsXY': 'Показано x={xFrom}–{xTo}, y={yFrom}–{yTo} страницы размером {width} × {height} px.',
         'detail.allReturned': 'Остальные фрагменты уже показывались.',
-        'detail.region': 'С сохранённой страницы · {{width}} × {{height}} px',
-        'detail.regionGeneric': 'Фрагмент сохранённого полностраничного снимка',
-        'detail.zoom': 'масштаб {{zoom}}×',
-        'detail.findHighlighted': 'Совпадение {{occurrence}} из {{total}} · выделено на живой странице.',
-        'detail.findPlain': 'Совпадение {{occurrence}} из {{total}} · видимый контур не добавлен.',
+        'detail.region': 'Страница {width} × {height} px',
+        'detail.regionGeneric': 'Область сохранённого полностраничного снимка',
+        'detail.zoom': 'масштаб {zoom}×',
+        'detail.findHighlighted': 'Совпадение {occurrence} из {total} · выделено на текущей странице.',
+        'detail.findPlain': 'Совпадение {occurrence} из {total} · обводка не отображается.',
         'detail.withFrame': 'Включая рамку окна браузера.',
-        'results': 'Результатов: {{count}}',
+        'results': 'Результатов: {count}',
         'open': 'Открыть снимок в просмотрщике',
         'loading': 'Загрузка снимка…',
         'unavailable': 'Не удалось загрузить снимок',
@@ -162,6 +164,7 @@ window.__ModuleLoader__.load({
 .bsr-badge[data-tone='warn']{color:var(--dsw-alias-state-warn-label)}
 .bsr-badge-dot{display:inline-block;flex:none;width:5px;height:5px;border-radius:50%;corner-shape:round;background:currentColor}
 .bsr-detail{min-width:0;overflow-wrap:anywhere;font-size:12px;font-weight:400;line-height:18px;color:var(--dsw-alias-label-tertiary)}
+.bsr-load-alert{display:flex;min-width:0;max-width:100%}
 .bsr-load-error{display:inline-flex;align-items:center;flex-wrap:wrap;gap:2px 6px;align-self:flex-start;max-width:100%;margin:0;padding:8px 12px;appearance:none;border:0.5px solid var(--dsw-alias-border-l2-darkmode-thin);border-radius:var(--dsw-radius-md);background:var(--dsw-alias-interactive-bg-hover-danger);color:var(--dsw-alias-label-tertiary);font-family:inherit;font-size:12px;font-weight:400;line-height:18px;text-align:left;cursor:pointer}
 .bsr-retry{color:var(--dsw-alias-label-secondary);text-decoration:underline;text-underline-offset:2px}
 .bsr-load-error:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
@@ -215,6 +218,11 @@ window.__ModuleLoader__.load({
       'Browser page screenshot',
       'Browser full-page screenshot region',
       'Browser full-page screenshot',
+      // Titles recorded by earlier releases remain readable in old sessions.
+      'Real-browser in-page find',
+      'Real-browser viewport',
+      'Real-browser web search',
+      'Real-browser page',
     ]
 
     const PREFIX_KIND = {
@@ -226,6 +234,10 @@ window.__ModuleLoader__.load({
       'Browser page screenshot': 'fetch',
       'Browser full-page screenshot region': 'region',
       'Browser full-page screenshot': 'full',
+      'Real-browser in-page find': 'find',
+      'Real-browser viewport': 'viewport',
+      'Real-browser web search': 'search',
+      'Real-browser page': 'fetch',
     }
 
     // Read the recorded call arguments. Malformed or missing JSON gives null.
@@ -261,16 +273,16 @@ window.__ModuleLoader__.load({
         }
       }
       const browser = /Browser: ([a-z]+) at (\d+)% default scale\./.exec(text)
-      const find = /^Find "(.*)", occurrence (\d+) of (\d+) accessible matches?: ([^\n]+)/m.exec(text)
+      const find = /^Find "(.*)", occurrence (\d+) of (\d+) accessible (?:matches|match\(es\)): ([^\n]+)/m.exec(text)
       const results = lines.filter((line) => /^\[\d+\] /.test(line)).length
-      const page = /The saved page is (\d+)x(\d+) px/.exec(text)
-      const shown = /Pixels shown: x=(\d+)\.\.(\d+), y=(\d+)\.\.(\d+)\./.exec(text)
-      const region = /Region of the saved full-page screenshot: (PNG|JPEG) \d+x\d+ px from a (\d+)x(\d+) px page, zoom ([0-9.]+)x\./.exec(text)
-      const format = /\bSaved format: (PNG|JPEG)\b/.exec(text) || /\b(?:Bounded snapshot|Next unseen tile), not the full page: (PNG|JPEG)\b/.exec(text) || /\bSaved source format: (PNG|JPEG)\b/.exec(text)
-      const snapshot = kind === 'continuation' || kind === 'snapshot' || /\bBounded snapshot, not the full page:/.test(text)
-      const continuation = kind === 'continuation' || /\bNext unseen tile, not the full page:/.test(text)
-      const fullPage = !snapshot && (kind === 'full' || /\bFull-page screenshot \d+x\d+ px/.test(text))
-      const viewport = !snapshot && !fullPage && (kind === 'viewport' || /\bViewport screenshot \d+x\d+ px/.test(text))
+      const page = /The saved page is (\d+)x(\d+)\s?px/.exec(text)
+      const shown = /(?:Pixels shown|Shown pixels): x=(\d+)\.\.(\d+), y=(\d+)\.\.(\d+)\./.exec(text)
+      const region = /(?:Region of the saved full-page screenshot|Region from the browser's saved full-page screenshot): (?:output )?(PNG|JPEG) \d+x\d+\s?px from a (\d+)x(\d+)\s?px page, zoom ([0-9.]+)x\./.exec(text)
+      const format = /\bSaved format: (PNG|JPEG)\b/i.exec(text) || /\bSaved source format: (PNG|JPEG)\b/i.exec(text) || /\b(?:Bounded snapshot(?: continuation tile)?|Next unseen tile), (?:NOT|not) the full page: (PNG|JPEG)\b/i.exec(text)
+      const snapshot = kind === 'continuation' || kind === 'snapshot' || /\b(?:Bounded snapshot(?: continuation tile)?|Next unseen tile), (?:NOT|not) the full page:/i.test(text)
+      const continuation = kind === 'continuation' || /\b(?:Bounded snapshot continuation tile, (?:NOT|not)|Next unseen tile, not) the full page:/i.test(text)
+      const fullPage = !snapshot && (kind === 'full' || /\bFull-page screenshot \d+x\d+(?:\s?px)?/.test(text))
+      const viewport = !snapshot && !fullPage && (kind === 'viewport' || /\bViewport screenshot \d+x\d+(?:\s?px)?/.test(text))
       return {
         text, title: title.trim(), images,
         kind,
@@ -288,7 +300,7 @@ window.__ModuleLoader__.load({
         continuation,
         final: continuation && /(?:End of saved page: this was the final unseen tile|have now been returned across)/.test(text),
         allReturned: /No unseen continuation remains[.:]/.test(text),
-        region: !snapshot && (kind === 'region' || /Region of the saved full-page screenshot:/.test(text)),
+        region: !snapshot && (kind === 'region' || /(?:Region of the saved full-page screenshot|Region from the browser's saved full-page screenshot):/.test(text)),
         regionInfo: region ? { pageWidth: Number(region[2]), pageHeight: Number(region[3]), zoom: Number(region[4]), format: region[1] } : null,
         fullPage,
         viewport,
@@ -297,7 +309,7 @@ window.__ModuleLoader__.load({
         pageHeight: page ? Number(page[2]) : region ? Number(region[3]) : null,
         shown: shown ? { x1: Number(shown[1]), x2: Number(shown[2]), y1: Number(shown[3]), y2: Number(shown[4]) } : null,
         format: region ? region[1] : format ? format[1] : null,
-        explicitFull: /Returned whole because full_page: true was requested/.test(text),
+        explicitFull: /Returned whole because full_page:\s?true was requested/.test(text),
       }
     }
 
@@ -317,7 +329,7 @@ window.__ModuleLoader__.load({
       return smallNumber(number) + '%'
     }
 
-    // The row summary is the query, URL or text the user would recognise.
+    // The row summary is the query, URL or text the user would recognize.
     function summaryFor(toolName, args, info, t) {
       if (toolName === 'browser_search') {
         return args && typeof args.query === 'string' ? oneLine(args.query) : ''
@@ -333,7 +345,10 @@ window.__ModuleLoader__.load({
       }
       if (toolName !== 'browser_view') return ''
       if (args) {
-        if (args.continuation === true) return info && info.final ? t('summary.finalTile') : t('summary.nextTile')
+        if (args.continuation === true) {
+          if (info && info.allReturned) return t('summary.repeatedPreview')
+          return info && info.final ? t('summary.finalTile') : t('summary.nextTile')
+        }
         if (args.full_page === true) return t('summary.wholeSaved')
         if (typeof args.scroll === 'string' && ['top', 'bottom', 'up', 'down'].includes(args.scroll)) return t('summary.scroll.' + args.scroll)
         if (args.region && typeof args.region === 'object' && !Array.isArray(args.region)) {
@@ -345,6 +360,7 @@ window.__ModuleLoader__.load({
         }
         if (Number(args.zoom) > 1) return t('summary.zoom', { zoom: smallNumber(args.zoom) })
       }
+      if (info && info.allReturned && info.snapshot) return t('summary.repeatedPreview')
       if (info && info.continuation) return info.final ? t('summary.finalTile') : t('summary.nextTile')
       if (info && info.region) return t('summary.region')
       if (info && info.fullPage) return t('badge.whole')
@@ -422,7 +438,7 @@ window.__ModuleLoader__.load({
       if (info.results > 0) facts.push(t('results', { count: info.results }))
       let badge = null
       let detail = ''
-      if (info.continuation) {
+      if (info.continuation && !info.allReturned) {
         badge = { tone: 'warn', text: info.final ? t('badge.finalTile') : t('badge.nextTile') }
         detail = rangeDetail(info, t)
       } else if (info.snapshot) {
@@ -469,7 +485,7 @@ window.__ModuleLoader__.load({
       if (typeof props.t === 'function') return props.t
       return (key, vars) => {
         let value = messages.en[key] || key
-        if (vars) value = value.replace(/\{\{(\w+)\}\}/g, (_, name) => vars[name] !== undefined ? String(vars[name]) : '')
+        if (vars) value = value.replace(/\{(\w+)\}/g, (_, name) => vars[name] !== undefined ? String(vars[name]) : '')
         return value
       }
     }
@@ -517,6 +533,7 @@ window.__ModuleLoader__.load({
       const [lightboxOpen, setLightboxOpen] = useState(false)
       const openerRef = useRef(null)
       const closeRef = useRef(null)
+      const retryRef = useRef(null)
 
       let peeked = null
       if (attachment && typeof loadImage === 'function' && typeof loadImage.peek === 'function') {
@@ -570,6 +587,12 @@ window.__ModuleLoader__.load({
           if (restore && typeof restore.focus === 'function') restore.focus()
         }
       }, [lightboxOpen, closeLightbox])
+
+      // A failed load replaces the focused frame with the retry control.
+      // Move focus with it and let role=alert announce the failure.
+      useEffect(() => {
+        if (open && failed && retryRef.current) retryRef.current.focus()
+      }, [open, failed])
 
       const retry = useCallback(() => { setFailedId(null); setLoaded(null); setAttempt((value) => value + 1) }, [])
       const onImageError = useCallback(() => {
@@ -630,8 +653,9 @@ window.__ModuleLoader__.load({
               h(Caption, { info, attachment, t })))
         } else if (canShowImage && failed) {
           body = h('div', { className: 'bsr-body' },
-            h('button', { type: 'button', className: 'bsr-load-error', onClick: retry, 'aria-label': t('unavailable') + '. ' + t('retry') },
-              h('span', null, t('unavailable')), ' ', h('span', { className: 'bsr-retry' }, t('retry'))))
+            h('div', { className: 'bsr-load-alert', role: 'alert' },
+              h('button', { ref: retryRef, type: 'button', className: 'bsr-load-error', onClick: retry, 'aria-label': t('unavailable') + '. ' + t('retry') },
+                h('span', null, t('unavailable')), ' ', h('span', { className: 'bsr-retry' }, t('retry')))))
         } else if (rawText !== '') {
           body = h('div', { className: 'bsr-body' },
             h('div', { className: 'bsr-output', 'data-tone': state === 'error' ? 'error' : state === 'stopped' ? 'stopped' : 'ok', role: state === 'error' ? 'alert' : undefined },
@@ -649,7 +673,6 @@ window.__ModuleLoader__.load({
         : null
 
       return h(Fragment, null,
-        h('style', null, CSS),
         h('div', { className: 'bsr', 'data-tool': toolName, 'data-state': state, 'data-open': open || undefined, 'aria-busy': running || undefined },
           statusLabel !== null ? h('span', { className: 'bsr-sr' }, statusLabel) : null,
           h('div', { className: 'bsr-head' },
@@ -674,6 +697,13 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        ctx.effect(() => {
+          const style = document.createElement('style')
+          style.setAttribute('data-bsr-styles', '')
+          style.textContent = CSS
+          document.head.appendChild(style)
+          return () => style.remove()
+        })
         ctx.effect(() => ctx.locale.register(NS, messages))
         const keys = ['browser_search', 'browser_fetch', 'browser_view', 'browser_find']
         for (const key of keys) {

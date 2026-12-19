@@ -1,0 +1,64 @@
+name: Bug report
+description: Report a problem with Browser Search on Windows.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use the private advisory link on the new issue page.
+        Remove passwords, personal data and private page content from logs and screenshots before posting.
+  - type: input
+    id: plugin_version
+    attributes:
+      label: Plugin version
+      description: Version from browser_search_doctor or the release tag.
+      placeholder: 0.3.0-alpha.6
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Windows version, DSH version, browser name and version.
+      placeholder: Windows 11, DSH 0.3.0-rc.4, Firefox 162
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The tool call or chat request that triggers the problem, in order.
+      placeholder: |
+        1. Call browser_fetch with ...
+        2. Call browser_view with ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead. Mention whether the problem is in the image, its text or the DSH card.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Tool output
+      description: Text part or error message, with private data removed.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for the same problem.
+          required: true
+        - label: I removed private data from everything I posted.
+          required: true

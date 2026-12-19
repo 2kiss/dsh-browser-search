@@ -2,7 +2,26 @@
   "name": "@local/dsh-browser-search",
   "version": "0.3.0-alpha.6",
   "private": true,
-  "description": "Browser search and page screenshots for DeepSeek Harness on Windows, using installed Firefox or Microsoft Edge.",
+  "description": "Google search and page screenshots for DeepSeek Harness on Windows, in installed Firefox or Microsoft Edge.",
+  "license": "MIT",
+  "author": "2kiss (https://github.com/2kiss)",
+  "homepage": "https://github.com/2kiss/dsh-browser-search#readme",
+  "bugs": {
+    "url": "https://github.com/2kiss/dsh-browser-search/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/2kiss/dsh-browser-search.git"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "browser-automation",
+    "screenshots",
+    "firefox",
+    "microsoft-edge",
+    "windows"
+  ],
   "type": "module",
   "exports": {
     ".": "./index.js",
@@ -19,7 +38,8 @@
     "locale/*.json",
     "docs",
     "assets/icon.svg",
-    "README.md"
+    "README.md",
+    "README.ru.md"
   ],
   "engines": {
     "dsh": ">=0.3.0-rc.4"

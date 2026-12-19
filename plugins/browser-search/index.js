@@ -198,7 +198,7 @@ class NativeHost {
     const run = async () => {
       if (this.closed) throw new Error('Browser Search host is closed')
       if (signal?.aborted) {
-        const error = new Error('Browser Search request was cancelled')
+        const error = new Error('Browser Search request was canceled')
         error.code = 'ABORT_ERR'
         error.name = 'AbortError'
         throw error
@@ -236,7 +236,7 @@ class NativeHost {
             settled = true
             finish()
             this.pending.delete(id)
-            const error = new Error('Browser Search request was cancelled')
+            const error = new Error('Browser Search request was canceled')
             error.code = 'ABORT_ERR'
             error.name = 'AbortError'
             reject(error)
@@ -281,7 +281,7 @@ class NativeHost {
 const browserProperty = {
   type: 'string',
   enum: ['auto', 'firefox', 'edge'],
-  description: 'Installed browser to use. Omit or pass auto to keep the current browser. Auto picks Firefox first, then Microsoft Edge.',
+  description: 'Installed browser to use. Omit or pass auto to keep the current browser. Auto selects Firefox first, then Microsoft Edge.',
 }
 
 const fullPageOptInProperty = {
@@ -342,7 +342,7 @@ function resultSummary(value) {
   ]
   if (value.kind === 'find' && value.match) {
     const m = value.match
-    lines.push(`Find "${m.text}", occurrence ${m.occurrence} of ${m.totalAccessibleMatches} accessible matches: ${m.highlighted ? 'scrolled into view and outlined in amber on the screenshot' : 'no visible outline could be placed'}.`)
+    lines.push(`Find "${m.text}", occurrence ${m.occurrence} of ${m.totalAccessibleMatches} accessible matches: ${m.highlighted ? 'scrolled into view and outlined in amber on the screenshot' : 'no visible outline was drawn'}.`)
   }
   if (value.results?.length) {
     lines.push('Results from the browser accessibility tree (Google redirect URLs are hidden). Open one with browser_fetch({result:N}):')
@@ -421,7 +421,7 @@ export function apply(ctx) {
       })
     } catch (error) {
       if (error?.code === 'DELEGATED_CALLER') throw new Error('Browser Search requires one-time consent from the user in the root session; a delegated subagent cannot grant it. No browser was launched.')
-      if (error?.code === 'ASK_ABORTED') throw new Error('Browser Search consent request was cancelled. No browser was launched.')
+      if (error?.code === 'ASK_ABORTED') throw new Error('Browser Search consent request was canceled. No browser was launched.')
       throw new Error(`Browser Search consent request failed: ${error?.message || error}. No browser was launched.`)
     }
     const selected = answer?.answers?.find((item) => item.id === 'browser-search-consent-v1')?.selected || []
