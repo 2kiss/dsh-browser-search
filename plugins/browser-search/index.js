@@ -46,7 +46,7 @@ async function saveConsent() {
 
 const BROWSER_SEARCH_GUIDE = `## Browser Search
 
-When browser_search, browser_fetch, browser_view or browser_find are available, use them for web lookups and for opening pages. They return content-only screenshots of pages rendered in a real browser.
+When browser_search, browser_fetch, browser_view or browser_find are available, use them for web lookups and for opening pages. They return screenshots of the current viewport in a real browser.
 
 Priority and consent
 - For web search, use browser_search before web_search. For a known URL, use browser_fetch with url before web_fetch. Use built-in web tools if Browser Search is unavailable, the user asks for them, or it keeps failing and a text fallback would still help. Tell the user when you fall back.
@@ -55,7 +55,7 @@ Priority and consent
 Search and reading
 - Give browser_search({query}) a short, specific query. Omit browser to keep the current default, or pass browser:"firefox"|"edge"|"chrome" when requested or when the current browser fails. Keep one browser for the task unless it stops working.
 - Read the attached screenshot before choosing the next action. Numbered results come from the browser accessibility tree and include results below the visible area. Open one with browser_fetch({result:N}); the numbers belong to the latest search. If none fits, change the query or pass a known URL.
-- Screenshots show the page content without browser tabs or toolbars. The browser runs at 130% scale. browser_view can scroll down, up, top or bottom and returns another viewport screenshot. region crops that current screenshot by percentages; zoom from 1 to 4 enlarges its pixels. Neither can show text outside the capture.
+- Screenshots include the browser window frame. The browser runs at 130% scale. browser_view can scroll down, up, top or bottom and returns another viewport screenshot. region crops that current screenshot by percentages; zoom from 1 to 4 enlarges its pixels. Neither can show text outside the capture.
 - For a specific passage on a long page, use browser_find({text, occurrence}). It scrolls to the match and returns a screenshot with it outlined in amber. Read the surrounding text. If the exact phrase is absent, try a shorter root word or synonym. occurrence selects among matches in accessibility-tree order.
 - Avoid scrolling through many unrelated screens. Locate relevant words with browser_find first. A full-document screenshot is not currently available, so deep content requires live scrolling or search.
 - Rely only on text you can read. Links, snippets, ads, AI summaries and unreadable areas do not establish page content. Cite the page you opened. Report captchas, paywalls, sign-in prompts, cookie walls or empty pages instead of guessing.
