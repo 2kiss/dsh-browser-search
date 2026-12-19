@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
         eyebrow: 'BROWSER SEARCH',
         'kind.search': 'Web search',
         'kind.fetch': 'Page opened',
-        'kind.view': 'Viewport',
+        'kind.view': 'Page screenshot',
         'kind.find': 'Find in page',
         running: 'Opening browser…',
         runningHint: 'Once access is approved, the screenshot sent to the model will appear here.',
@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
         eyebrow: 'BROWSER SEARCH',
         'kind.search': 'Веб-поиск',
         'kind.fetch': 'Страница открыта',
-        'kind.view': 'Снимок экрана',
+        'kind.view': 'Снимок страницы',
         'kind.find': 'Поиск по странице',
         running: 'Открываю браузер…',
         runningHint: 'Если пользователь разрешит доступ, здесь появится скриншот, который получит модель.',
@@ -143,10 +143,11 @@ window.__ModuleLoader__.load({
       const text = parts.filter((p) => p && p.type === 'text' && typeof p.text === 'string').map((p) => p.text).join('\n')
       const first = text.split('\n')[0] || ''
       let title = first
-      for (const prefix of ['Real-browser in-page find — ', 'Real-browser viewport — ', 'Real-browser web search — ', 'Real-browser page — ']) {
-        if (title.startsWith(prefix)) { title = title.slice(prefix.length); break }
+      for (const prefix of ['Real-browser in-page find', 'Real-browser viewport', 'Real-browser web search', 'Real-browser page', 'Browser full-page screenshot region', 'Browser full-page screenshot']) {
+        const separator = title.startsWith(prefix + ': ') ? ': ' : title.startsWith(prefix + ' — ') ? ' — ' : null
+        if (separator) { title = title.slice(prefix.length + separator.length); break }
       }
-      const meta = /Browser: ([a-z]+) at (\d+)% default scale\. Screenshot (\d+)x(\d+)px/.exec(text)
+      const meta = /Browser: ([a-z]+) at (\d+)% default scale\./.exec(text)
       const resultLines = text.split('\n').filter((line) => /^\[\d+\] /.test(line)).length
       const match = /^Find "(.+?)", occurrence/.exec(text)
       const images = parts.filter((p) => p && p.type === 'image' && p.attachment && p.attachment.attachmentId).map((p) => p.attachment)

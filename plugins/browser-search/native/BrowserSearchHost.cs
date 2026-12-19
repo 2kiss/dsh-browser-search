@@ -5,6 +5,10 @@
 // are never written to. Chromium's window bounds are outside every monitor.
 // No extension, CDP/DevTools, injected JavaScript, VM, virtual display driver,
 // external package, page DOM scraping, or synthetic SendInput is used.
+// Full-page images are produced and saved by the installed browsers themselves:
+// Firefox's built-in Screenshot command and Edge's built-in Web capture command.
+// This host only drives their native controls through UI Automation and moves
+// the file the browser saved. It does not assemble images from viewport captures.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -67,7 +71,7 @@ namespace BrowserSearch.Host
 
     internal static class Program
     {
-        private const string Version = "0.3.0-alpha.3";
+        private const string Version = "0.3.0-alpha.4";
         private const double DefaultPageScale = 1.30;
         private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CLOSE = 0x0010;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
@@ -75,6 +79,8 @@ namespace BrowserSearch.Host
         private static string dataDir, desktopName;
         private static IntPtr desktop;
         private static BrowserSession active;
+        private static string storedFullPagePath, storedFullPageEngine, storedFullPageMediaType;
+        private static int storedFullPageWidth, storedFullPageHeight;
 
         private static int Main(string[] args)
         {
@@ -127,6 +133,7 @@ namespace BrowserSearch.Host
                         case "fetch": res = Fetch(req, res); break;
                         case "view": res = View(req, res); break;
                         case "find": res = Find(req, res); break;
+                        case "fullpage": res = FullPage(req, res); break;
                         case "close": CloseBrowser(); res["closed"] = true; break;
                         case "quit": CloseBrowser(); res["closing"] = true; break;
                         default: throw new ArgumentException("Unknown operation: " + op);
@@ -182,8 +189,16 @@ namespace BrowserSearch.Host
             res["version"] = Version;
             res["platform"] = "win32";
             res["transport"] = "windows-isolated-desktop-uia";
-            res["input"] = "uia-value+posted-enter";
+            res["input"] = "uia-value+uia-invoke+posted-enter";
             res["clipboardUsed"] = false;
+            res["fullPage"] = new Dictionary<string, object>
+            {
+                { "firefox", "Built-in Screenshot toolbar command: Save full page, then Download. PNG." },
+                { "edge", "Built-in Settings and more > Screenshot > Capture full page, then Save. JPEG." },
+                { "chrome", null }
+            };
+            res["fullPageAssembly"] = "produced by the installed browser; no host-side viewport stitching";
+            res["stitchedByHost"] = false;
             res["browsers"] = InstalledBrowsers();
             res["running"] = active == null ? null : SessionInfo(active);
             res["screenReadersNote"] = "UIA is used for native browser controls; no document text is returned as a page representation.";
@@ -206,30 +221,85 @@ namespace BrowserSearch.Host
         {
             Directory.CreateDirectory(profile);
             string userJs = Path.Combine(profile, "user.js");
-            if (!File.Exists(userJs))
+            var sb = new StringBuilder();
+            foreach (string line in new[]
             {
-                var sb = new StringBuilder();
-                foreach (string line in new[]
-                {
-                    "user_pref(\"browser.shell.checkDefaultBrowser\", false);",
-                    "user_pref(\"browser.aboutwelcome.enabled\", false);",
-                    "user_pref(\"browser.startup.upgradeDialog.enabled\", false);",
-                    "user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");",
-                    "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);",
-                    "user_pref(\"datareporting.healthreport.uploadEnabled\", false);",
-                    "user_pref(\"toolkit.telemetry.enabled\", false);",
-                    "user_pref(\"browser.tabs.warnOnClose\", false);",
-                    "user_pref(\"signon.rememberSignons\", false);",
-                    "user_pref(\"browser.startup.page\", 0);",
-                    "user_pref(\"browser.sessionstore.resume_from_crash\", false);",
-                    "user_pref(\"browser.sessionstore.max_resumed_crashes\", 0);",
-                    "user_pref(\"browser.sessionstore.max_tabs_undo\", 0);",
-                    "user_pref(\"intl.accept_languages\", \"en-US,en\");",
-                    "user_pref(\"widget.windows.window_occlusion_tracking.enabled\", false);",
-                    "user_pref(\"layout.css.devPixelsPerPx\", \"1.30\");"
-                }) sb.AppendLine(line);
-                File.WriteAllText(userJs, sb.ToString(), new UTF8Encoding(false));
+                "user_pref(\"browser.shell.checkDefaultBrowser\", false);",
+                "user_pref(\"browser.aboutwelcome.enabled\", false);",
+                "user_pref(\"browser.startup.upgradeDialog.enabled\", false);",
+                "user_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");",
+                "user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);",
+                "user_pref(\"datareporting.healthreport.uploadEnabled\", false);",
+                "user_pref(\"toolkit.telemetry.enabled\", false);",
+                "user_pref(\"browser.tabs.warnOnClose\", false);",
+                "user_pref(\"signon.rememberSignons\", false);",
+                "user_pref(\"browser.startup.page\", 0);",
+                "user_pref(\"browser.sessionstore.resume_from_crash\", false);",
+                "user_pref(\"browser.sessionstore.max_resumed_crashes\", 0);",
+                "user_pref(\"browser.sessionstore.max_tabs_undo\", 0);",
+                "user_pref(\"intl.accept_languages\", \"en-US,en\");",
+                "user_pref(\"widget.windows.window_occlusion_tracking.enabled\", false);",
+                "user_pref(\"layout.css.devPixelsPerPx\", \"1.30\");"
+            }) sb.AppendLine(line);
+
+            // The dedicated profile saves built-in Screenshot output only inside this
+            // host's temporary folder. Firefox creates the final directory itself.
+            sb.AppendLine("user_pref(\"browser.download.useDownloadDir\", true);");
+            sb.AppendLine("user_pref(\"browser.screenshots.folderList\", 2);");
+            sb.AppendLine("user_pref(\"browser.screenshots.dir\", " + Json.Serialize(Path.Combine(dataDir, "shots", "firefox-native")) + ");");
+
+            // Current Firefox keeps Screenshot in the toolbar customization palette.
+            // Put its ordinary toolbar button after the address bar in this profile.
+            var state = new Dictionary<string, object>
+            {
+                { "placements", new Dictionary<string, object>
+                    {
+                        { "widget-overflow-fixed-list", new object[0] },
+                        { "unified-extensions-area", new object[0] },
+                        { "nav-bar", new object[] { "sidebar-button", "back-button", "forward-button", "stop-reload-button", "customizableui-special-spring1", "vertical-spacer", "urlbar-container", "screenshot-button", "customizableui-special-spring2", "downloads-button", "ipprotection-button", "fxa-toolbar-menu-button", "reset-pbm-toolbar-button", "unified-extensions-button" } },
+                        { "toolbar-menubar", new object[] { "menubar-items" } },
+                        { "TabsToolbar", new object[] { "tabbrowser-tabs", "new-tab-button", "customizableui-special-spring3", "alltabs-button" } },
+                        { "vertical-tabs", new object[0] },
+                        { "PersonalToolbar", new object[] { "personal-bookmarks" } }
+                    }
+                },
+                { "seen", new object[] { "reset-pbm-toolbar-button", "developer-button", "screenshot-button", "ipprotection-button" } },
+                { "dirtyAreaCache", new object[] { "nav-bar", "TabsToolbar", "vertical-tabs" } },
+                { "currentVersion", 28 },
+                { "newElementCount", 3 }
+            };
+            string stateJson = Json.Serialize(state);
+            sb.AppendLine("user_pref(\"browser.uiCustomization.state\", " + Json.Serialize(stateJson) + ");");
+            File.WriteAllText(userJs, sb.ToString(), new UTF8Encoding(false));
+        }
+
+        private static void WriteEdgeProfile(string profile)
+        {
+            // Edge's native Web capture saves a JPEG download. Keep that download in
+            // the host's temporary folder instead of the user's Downloads folder.
+            string defaultDir = Path.Combine(profile, "Default");
+            string outputDir = Path.Combine(dataDir, "shots", "edge-native");
+            Directory.CreateDirectory(defaultDir);
+            Directory.CreateDirectory(outputDir);
+            string prefsPath = Path.Combine(defaultDir, "Preferences");
+            Dictionary<string, object> prefs = null;
+            if (File.Exists(prefsPath))
+            {
+                try { prefs = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(prefsPath, Encoding.UTF8)); } catch { prefs = null; }
             }
+            if (prefs == null) prefs = new Dictionary<string, object>();
+            foreach (string section in new[] { "download", "savefile" })
+            {
+                Dictionary<string, object> child = null;
+                object raw;
+                if (prefs.TryGetValue(section, out raw)) child = raw as Dictionary<string, object>;
+                if (child == null) { child = new Dictionary<string, object>(); prefs[section] = child; }
+                child["default_directory"] = outputDir;
+            }
+            Dictionary<string, object> downloadPrefs = (Dictionary<string, object>)prefs["download"];
+            downloadPrefs["prompt_for_download"] = false;
+            downloadPrefs["directory_upgrade"] = true;
+            File.WriteAllText(prefsPath, Json.Serialize(prefs), new UTF8Encoding(false));
         }
 
         private static BrowserSession StartBrowser(string browser, string requested)
@@ -237,7 +307,12 @@ namespace BrowserSearch.Host
             string exe = FindExe(browser);
             if (exe == null) throw new InvalidOperationException("Browser is not installed: " + browser);
             string profile = Path.Combine(dataDir, "profiles", browser);
-            if (browser == "firefox") WriteFirefoxProfile(profile); else Directory.CreateDirectory(profile);
+            if (browser == "firefox") WriteFirefoxProfile(profile);
+            else
+            {
+                Directory.CreateDirectory(profile);
+                if (browser == "edge") WriteEdgeProfile(profile);
+            }
             string cmd;
             int logicalWidth = (int)Math.Round(1440 / DefaultPageScale), logicalHeight = (int)Math.Round(900 / DefaultPageScale);
             if (browser == "firefox")
@@ -360,6 +435,7 @@ namespace BrowserSearch.Host
         {
             string query = Str(req, "query");
             if (string.IsNullOrWhiteSpace(query)) throw new ArgumentException("query is required");
+            ClearStoredFullPage();
             BrowserSession s = EnsureBrowser(Str(req, "browser"));
             if (s.browser == "firefox")
             {
@@ -380,6 +456,7 @@ namespace BrowserSearch.Host
         private static Dictionary<string, object> Fetch(Dictionary<string, object> req, Dictionary<string, object> res)
         {
             int resultIndex = Int(req, "result", 0);
+            ClearStoredFullPage();
             if (resultIndex > 0)
             {
                 BrowserSession current = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
@@ -409,10 +486,329 @@ namespace BrowserSearch.Host
             res["clipboardUsed"] = false;
             res["inputMethod"] = "Windows UI Automation native value pattern + posted Enter";
             res["pageScaleFactor"] = DefaultPageScale;
-            if (!Has(req, "capture") || Convert.ToBoolean(req["capture"])) res["image"] = Capture(s, req);
+            if (!Has(req, "capture") || Convert.ToBoolean(req["capture"]))
+            {
+                if (!Has(req, "full_page") || Convert.ToBoolean(req["full_page"])) res["image"] = CaptureNativeFullPage(s);
+                else res["image"] = Capture(s, req);
+            }
             res["links"] = Links(s.hwnd);
             res["results"] = Results(s.hwnd);
             return res;
+        }
+
+        private static void ClearStoredFullPage()
+        {
+            storedFullPagePath = null;
+            storedFullPageEngine = null;
+            storedFullPageMediaType = null;
+            storedFullPageWidth = 0;
+            storedFullPageHeight = 0;
+        }
+
+        private static bool Ready(AutomationElement e)
+        {
+            try { return e != null && e.Current.IsEnabled && !e.Current.IsOffscreen; } catch { return false; }
+        }
+
+        private static AutomationElement WaitForAutomation(IntPtr hwnd, Func<AutomationElement, AutomationElement> finder, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (true)
+            {
+                try
+                {
+                    AutomationElement root = AutomationElement.FromHandle(hwnd);
+                    AutomationElement found = finder(root);
+                    if (found != null) return found;
+                }
+                catch { }
+                if (sw.ElapsedMilliseconds >= timeoutMs) return null;
+                Thread.Sleep(180);
+            }
+        }
+
+        private static void InvokeNative(AutomationElement el, string label)
+        {
+            object pat;
+            if (el == null || !el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                throw new InvalidOperationException("The browser's native control supports no Invoke action: " + label);
+            ((InvokePattern)pat).Invoke();
+        }
+
+        private static HashSet<string> SnapshotFiles(string dir)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (Directory.Exists(dir)) foreach (string f in Directory.GetFiles(dir)) set.Add(f);
+            return set;
+        }
+
+        private static AutomationElement FindFirefoxDownloadToolbar(AutomationElement root)
+        {
+            var condition = new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                new PropertyCondition(AutomationElement.AutomationIdProperty, "main-button"));
+            var rows = new List<KeyValuePair<AutomationElement, System.Windows.Rect>>();
+            foreach (AutomationElement button in root.FindAll(TreeScope.Descendants, condition))
+            {
+                try
+                {
+                    if (!Ready(button)) continue;
+                    System.Windows.Rect r = button.Current.BoundingRectangle;
+                    if (!ValidRect(r)) continue;
+                    rows.Add(new KeyValuePair<AutomationElement, System.Windows.Rect>(button, r));
+                }
+                catch { }
+            }
+            // The ready preview renders four moz-buttons on one toolbar row: Retry,
+            // Cancel, Copy and Download. Pick the rightmost button in a row of at
+            // least three equally tall native buttons. This does not depend on UI language.
+            AutomationElement best = null;
+            System.Windows.Rect bestRect = new System.Windows.Rect();
+            foreach (var row in rows)
+            {
+                int peers = 0;
+                foreach (var other in rows)
+                    if (Math.Abs(other.Value.Top - row.Value.Top) <= 8 && Math.Abs(other.Value.Height - row.Value.Height) <= 8) peers++;
+                if (peers < 3) continue;
+                if (best == null || row.Value.Left > bestRect.Left) { best = row.Key; bestRect = row.Value; }
+            }
+            return best;
+        }
+
+        private static Dictionary<string, object> CaptureWithFirefoxScreenshotUI(BrowserSession s)
+        {
+            string nativeDir = Path.Combine(dataDir, "shots", "firefox-native");
+            var before = SnapshotFiles(nativeDir);
+            AutomationElement shot = WaitForAutomation(s.hwnd, root =>
+            {
+                AutomationElement el = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "screenshot-button"));
+                return Ready(el) ? el : null;
+            }, 12000);
+            if (shot == null) throw new TimeoutException("Firefox's built-in Screenshot toolbar button was not found");
+            InvokeNative(shot, "Firefox Screenshot");
+
+            AutomationElement full = WaitForAutomation(s.hwnd, root =>
+            {
+                AutomationElement el = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "full-page"));
+                return Ready(el) ? el : null;
+            }, 20000);
+            if (full == null) throw new TimeoutException("Firefox's Screenshot panel did not offer its full-page action");
+            InvokeNative(full, "Firefox Save full page");
+
+            AutomationElement download = WaitForAutomation(s.hwnd, FindFirefoxDownloadToolbar, 240000);
+            if (download == null) throw new TimeoutException("Firefox did not finish rendering the full-page preview");
+            InvokeNative(download, "Firefox Download");
+
+            SavedNativeImage saved = WaitForNativeImage(nativeDir, before, 60000);
+            return StoreNativeImage("firefox-built-in-screenshot", saved);
+        }
+
+        private static AutomationElement EdgeControl(IntPtr hwnd, string automationId)
+        {
+            return WaitForAutomation(hwnd, root =>
+            {
+                AutomationElement el = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, automationId));
+                return Ready(el) ? el : null;
+            }, 10000);
+        }
+
+        private static bool CloseEdgeCaptureEditor(BrowserSession s)
+        {
+            try
+            {
+                AutomationElement close = EdgeControl(s.hwnd, "close_button_id");
+                if (close == null) return true;
+                InvokeNative(close, "Edge Web capture Close");
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 10000)
+                {
+                    Thread.Sleep(180);
+                    try
+                    {
+                        AutomationElement root = AutomationElement.FromHandle(s.hwnd);
+                        AutomationElement still = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "close_button_id"));
+                        if (still == null || !Ready(still)) return true;
+                    }
+                    catch { return true; }
+                }
+                return false;
+            }
+            catch { return false; }
+        }
+
+        private static Dictionary<string, object> CaptureWithEdgeWebCaptureUI(BrowserSession s)
+        {
+            string nativeDir = Path.Combine(dataDir, "shots", "edge-native");
+            Directory.CreateDirectory(nativeDir);
+            var before = SnapshotFiles(nativeDir);
+
+            AutomationElement menu = WaitForAutomation(s.hwnd, root =>
+            {
+                AutomationElement el = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "view_1011"));
+                return Ready(el) ? el : null;
+            }, 12000);
+            if (menu == null) throw new TimeoutException("Edge's Settings and more button was not found");
+            object pat;
+            if (!menu.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat)) throw new InvalidOperationException("Edge's main menu cannot be expanded through UI Automation");
+            ((ExpandCollapsePattern)pat).Expand();
+
+            AutomationElement screenshotItem = WaitForAutomation(s.hwnd, root =>
+            {
+                foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem)))
+                {
+                    try { if (item.Current.Name == "Screenshot" && Ready(item)) return item; } catch { }
+                }
+                return null;
+            }, 12000);
+            if (screenshotItem == null) throw new TimeoutException("Edge's built-in Screenshot menu item was not found");
+            InvokeNative(screenshotItem, "Edge menu Screenshot");
+
+            AutomationElement full = WaitForAutomation(s.hwnd, root =>
+            {
+                foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton)))
+                {
+                    try
+                    {
+                        if (!Ready(item)) continue;
+                        if (item.Current.Name == "Capture full page" || item.Current.AutomationId == "view_52561") return item;
+                    }
+                    catch { }
+                }
+                return null;
+            }, 20000);
+            if (full == null) throw new TimeoutException("Edge's Web capture toolbar did not offer Capture full page");
+            if (!full.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat)) throw new InvalidOperationException("Edge's Capture full page option cannot be selected through UI Automation");
+            ((SelectionItemPattern)pat).Select();
+
+            AutomationElement save = WaitForAutomation(s.hwnd, root =>
+            {
+                AutomationElement el = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "save_button_id"));
+                return Ready(el) ? el : null;
+            }, 240000);
+            if (save == null) throw new TimeoutException("Edge did not finish rendering the full-page capture");
+            InvokeNative(save, "Edge Web capture Save");
+
+            SavedNativeImage saved = WaitForNativeImage(nativeDir, before, 60000);
+            if (!CloseEdgeCaptureEditor(s)) throw new InvalidOperationException("Edge saved the capture, but its Web capture editor did not close");
+            return StoreNativeImage("edge-web-capture", saved);
+        }
+
+        private static Dictionary<string, object> CaptureNativeFullPage(BrowserSession s)
+        {
+            if (s.browser != "firefox" && s.browser != "edge")
+                throw new NotSupportedException("A native full-page screenshot is available in installed Firefox and Microsoft Edge. This browser has no supported full-page screenshot command; omit full_page or pass full_page:false for a viewport capture.");
+            try
+            {
+                if (s.browser == "firefox") return CaptureWithFirefoxScreenshotUI(s);
+                return CaptureWithEdgeWebCaptureUI(s);
+            }
+            catch (Exception ex)
+            {
+                // An interrupted native capture can leave its editor open. Reset the
+                // private browser instance so the next tool call starts cleanly.
+                CloseBrowser();
+                throw new InvalidOperationException("The browser's native full-page screenshot failed: " + ex.Message, ex);
+            }
+        }
+
+        private static Dictionary<string, object> FullPage(Dictionary<string, object> req, Dictionary<string, object> res)
+        {
+            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
+            ClearStoredFullPage();
+            res["kind"] = "view";
+            res["session"] = SessionInfo(s);
+            res["clipboardUsed"] = false;
+            res["pageScaleFactor"] = DefaultPageScale;
+            res["image"] = CaptureNativeFullPage(s);
+            res["links"] = Links(s.hwnd);
+            res["results"] = Results(s.hwnd);
+            return res;
+        }
+
+        private sealed class SavedNativeImage
+        {
+            public string path, mediaType, format;
+            public int width, height;
+            public long bytes;
+        }
+
+        private static SavedNativeImage InspectSavedImage(string path)
+        {
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    byte[] head = new byte[8];
+                    int n = fs.Read(head, 0, head.Length);
+                    bool png = n >= 8 && head[0] == 0x89 && head[1] == 0x50 && head[2] == 0x4E && head[3] == 0x47 && head[4] == 0x0D && head[5] == 0x0A && head[6] == 0x1A && head[7] == 0x0A;
+                    bool jpeg = n >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF;
+                    if (!png && !jpeg) return null;
+                    fs.Position = 0;
+                    using (Image img = Image.FromStream(fs))
+                    {
+                        if (img.Width <= 0 || img.Height <= 0) return null;
+                        return new SavedNativeImage
+                        {
+                            path = path, width = img.Width, height = img.Height, bytes = new FileInfo(path).Length,
+                            format = png ? "PNG" : "JPEG", mediaType = png ? "image/png" : "image/jpeg"
+                        };
+                    }
+                }
+            }
+            catch { return null; }
+        }
+
+        private static SavedNativeImage WaitForNativeImage(string dir, HashSet<string> before, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            string lastPath = null;
+            long lastLen = -1, lastStamp = -1, stableSince = 0;
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                if (Directory.Exists(dir))
+                {
+                    foreach (string path in Directory.GetFiles(dir))
+                    {
+                        if (before.Contains(path)) continue;
+                        string ext = Path.GetExtension(path).ToLowerInvariant();
+                        if (ext != ".png" && ext != ".jpg" && ext != ".jpeg") continue;
+                        long len, stamp;
+                        try { len = new FileInfo(path).Length; stamp = File.GetLastWriteTimeUtc(path).Ticks; } catch { continue; }
+                        if (len <= 0) continue;
+                        if (path != lastPath || len != lastLen || stamp != lastStamp)
+                        {
+                            lastPath = path; lastLen = len; lastStamp = stamp; stableSince = sw.ElapsedMilliseconds;
+                            continue;
+                        }
+                        if (sw.ElapsedMilliseconds - stableSince < 350) continue;
+                        SavedNativeImage info = InspectSavedImage(path);
+                        if (info != null) return info;
+                    }
+                }
+                Thread.Sleep(180);
+            }
+            throw new TimeoutException("The browser did not finish saving its native full-page screenshot inside its temporary folder");
+        }
+
+        private static Dictionary<string, object> StoreNativeImage(string engine, SavedNativeImage saved)
+        {
+            string ext = saved.format == "PNG" ? ".png" : ".jpg";
+            string outPath = Path.Combine(dataDir, "shots", DateTime.UtcNow.Ticks.ToString(Inv) + "-" + Guid.NewGuid().ToString("N").Substring(0, 8) + "-fullpage" + ext);
+            File.Move(saved.path, outPath);
+            storedFullPagePath = outPath;
+            storedFullPageEngine = engine;
+            storedFullPageMediaType = saved.mediaType;
+            storedFullPageWidth = saved.width;
+            storedFullPageHeight = saved.height;
+            return new Dictionary<string, object>
+            {
+                { "path", outPath }, { "width", saved.width }, { "height", saved.height },
+                { "sourceWidth", saved.width }, { "sourceHeight", saved.height }, { "bytes", saved.bytes },
+                { "mediaType", saved.mediaType }, { "format", saved.format }, { "zoom", 1.0 },
+                { "fullPage", true }, { "contentOnly", true }, { "captureScope", "full-page-content" },
+                { "captureEngine", engine }, { "browserNative", true }, { "stitchedByHost", false },
+                { "highlighted", false }
+            };
         }
 
         private static Dictionary<string, object> View(Dictionary<string, object> req, Dictionary<string, object> res)
@@ -420,6 +816,17 @@ namespace BrowserSearch.Host
             BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
             string scroll = Str(req, "scroll");
             int pages = Int(req, "pages", 1);
+            if (scroll == null && !string.IsNullOrEmpty(storedFullPagePath) && File.Exists(storedFullPagePath))
+            {
+                res["kind"] = "view";
+                res["session"] = SessionInfo(s);
+                res["clipboardUsed"] = false;
+                res["pageScaleFactor"] = DefaultPageScale;
+                res["image"] = CaptureStoredFullPage(req);
+                res["links"] = Links(s.hwnd);
+                res["results"] = Results(s.hwnd);
+                return res;
+            }
             if (scroll != null)
             {
                 AutomationElement root = AutomationElement.FromHandle(s.hwnd);
@@ -466,6 +873,55 @@ namespace BrowserSearch.Host
             res["links"] = Links(s.hwnd);
             res["results"] = Results(s.hwnd);
             return res;
+        }
+
+        private static Dictionary<string, object> CaptureStoredFullPage(Dictionary<string, object> req)
+        {
+            // Inspection of the browser's saved full-page image: rectangular crop
+            // and optional pixel enlargement only. No rows are assembled from
+            // scrolled captures and the stored original is never overwritten.
+            int sw = storedFullPageWidth, sh = storedFullPageHeight;
+            Rectangle src = new Rectangle(0, 0, sw, sh);
+            if (Has(req, "region"))
+            {
+                var region = req["region"] as Dictionary<string, object>;
+                if (region == null) throw new ArgumentException("region must be an object");
+                double xp = Dbl(region, "x_percent", 0), yp = Dbl(region, "y_percent", 0);
+                double wp = Dbl(region, "width_percent", 100), hp = Dbl(region, "height_percent", 100);
+                if (xp < 0 || yp < 0 || wp <= 0 || hp <= 0 || xp + wp > 100.01 || yp + hp > 100.01)
+                    throw new ArgumentException("region percentages must fit inside 0..100 of the saved full-page image");
+                int rx = (int)Math.Round(sw * xp / 100.0), ry = (int)Math.Round(sh * yp / 100.0);
+                int rw = Math.Max(1, (int)Math.Round(sw * wp / 100.0)), rh = Math.Max(1, (int)Math.Round(sh * hp / 100.0));
+                if (rx + rw > sw) rw = sw - rx;
+                if (ry + rh > sh) rh = sh - ry;
+                src = new Rectangle(rx, ry, rw, rh);
+            }
+            double zoom = Math.Max(1.0, Math.Min(4.0, Dbl(req, "zoom", 1.0)));
+            int dw = (int)Math.Round(src.Width * zoom), dh = (int)Math.Round(src.Height * zoom);
+            string outPath = Path.Combine(dataDir, "shots", DateTime.UtcNow.Ticks.ToString(Inv) + "-" + Guid.NewGuid().ToString("N").Substring(0, 6) + "-region.png");
+            using (var fs = new FileStream(storedFullPagePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (Image img = Image.FromStream(fs))
+            using (var dst = new Bitmap(dw, dh, PixelFormat.Format32bppArgb))
+            {
+                using (var g = Graphics.FromImage(dst))
+                {
+                    g.Clear(Color.White);
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(img, new Rectangle(0, 0, dw, dh), src, GraphicsUnit.Pixel);
+                }
+                dst.Save(outPath, ImageFormat.Png);
+            }
+            return new Dictionary<string, object>
+            {
+                { "path", outPath }, { "width", dw }, { "height", dh }, { "sourceWidth", sw }, { "sourceHeight", sh },
+                { "pageWidth", sw }, { "pageHeight", sh },
+                { "regionPixels", new Dictionary<string, object> { { "x", src.X }, { "y", src.Y }, { "width", src.Width }, { "height", src.Height } } },
+                { "zoom", zoom }, { "captureScope", "full-page-content" }, { "mediaType", "image/png" },
+                { "highlighted", false }, { "fullPage", false }, { "croppedFromFullPage", true },
+                { "sourceMediaType", storedFullPageMediaType }, { "captureEngine", storedFullPageEngine },
+                { "browserNative", false }, { "derivedFromNativeFullPage", true }
+            };
         }
 
         private static bool ValidRect(System.Windows.Rect r)
@@ -786,6 +1242,7 @@ namespace BrowserSearch.Host
         {
             BrowserSession s = active;
             active = null;
+            ClearStoredFullPage();
             if (s == null) return;
             try
             {

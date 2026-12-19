@@ -46,18 +46,20 @@ async function saveConsent() {
 
 const BROWSER_SEARCH_GUIDE = `## Browser Search
 
-When browser_search, browser_fetch, browser_view or browser_find are available, use them for web lookups and for opening pages. They return screenshots of the current viewport in a real browser.
+When browser_search, browser_fetch, browser_view or browser_find are available, use them for web lookups and for opening pages. They return screenshots from a real installed browser.
 
 Priority and consent
 - For web search, use browser_search before web_search. For a known URL, use browser_fetch with url before web_fetch. Use built-in web tools if Browser Search is unavailable, the user asks for them, or it keeps failing and a text fallback would still help. Tell the user when you fall back.
 - The first browser call may open a consent card. Call the tool and let the user answer. Do not claim approval unless the tool succeeded. If consent is denied or unavailable, stop and report it. Subagents cannot grant consent; the call must run in the user's root session.
 
 Search and reading
-- Give browser_search({query}) a short, specific query. Omit browser to keep the current default, or pass browser:"firefox"|"edge"|"chrome" when requested or when the current browser fails. Keep one browser for the task unless it stops working.
-- Read the attached screenshot before choosing the next action. Numbered results come from the browser accessibility tree and include results below the visible area. Open one with browser_fetch({result:N}); the numbers belong to the latest search. If none fits, change the query or pass a known URL.
-- Screenshots include the browser window frame. The browser runs at 130% scale. browser_view can scroll down, up, top or bottom and returns another viewport screenshot. region crops that current screenshot by percentages; zoom from 1 to 4 enlarges its pixels. Neither can show text outside the capture.
-- For a specific passage on a long page, use browser_find({text, occurrence}). It scrolls to the match and returns a screenshot with it outlined in amber. Read the surrounding text. If the exact phrase is absent, try a shorter root word or synonym. occurrence selects among matches in accessibility-tree order.
-- Avoid scrolling through many unrelated screens. Locate relevant words with browser_find first. A full-document screenshot is not currently available, so deep content requires live scrolling or search.
+- Give browser_search({query}) a short, specific query. Omit browser to keep the current default, or pass browser:"firefox"|"edge"|"chrome" when requested, or when the current browser fails. Keep one browser for the task unless it stops working.
+- browser_search and browser_fetch return a full-page screenshot of the page content, without browser tabs or toolbars. Firefox renders and saves it with its built-in Screenshot command (Save full page) as PNG. Microsoft Edge renders and saves it with its built-in Web capture (Capture full page) as JPEG. The plugin does not stitch viewport captures. The dedicated browser profile runs at 130% device scale. Pass full_page:false only when a viewport capture is enough, or when using Chrome, which has no supported native full-page command here.
+- Read the attached overview before choosing the next action. Numbered results from browser_search come from the browser accessibility tree and include results below the visible area. Open one with browser_fetch({result:N}); the numbers belong to the latest search. If none fits, change the query or pass a known URL.
+- A full-page image can be tall and is normalized for display. Use browser_view with region {x_percent, y_percent, width_percent, height_percent} relative to the whole saved page, and optional zoom from 1 to 4, to inspect a section at source resolution. Example: {x_percent:0, y_percent:40, width_percent:100, height_percent:15}. browser_view crops the browser's saved full-page image; it does not recapture the page. Zoom only enlarges existing pixels. Prefer a tight region at zoom 1 when the text is small. The saved full-page image stays available until the next search, navigation or browser reset.
+- For a specific passage, use browser_find({text, occurrence}). It scrolls the live page to the match and returns a viewport screenshot with the match outlined in amber. Read the surrounding text. If the exact phrase is absent, try a shorter root word or synonym. browser_find leaves the saved full-page image intact.
+- browser_view with scroll (top, bottom, up or down) and optional pages moves the live page and returns a viewport screenshot including the browser window frame. Without scroll, browser_view returns a region of the saved full-page image when one exists, otherwise a fresh viewport screenshot. Only viewport screenshots include browser chrome.
+- Avoid scrolling through many unrelated screens. Inspect the full-page overview first, then request regions or use browser_find.
 - Rely only on text you can read. Links, snippets, ads, AI summaries and unreadable areas do not establish page content. Cite the page you opened. Report captchas, paywalls, sign-in prompts, cookie walls or empty pages instead of guessing.
 - The separate browser profile is anonymous. Do not attempt logins, purchases, forms, downloads or other side effects. At the end, answer briefly from what the screenshots showed.`
 
@@ -180,13 +182,29 @@ function clip(text, max) {
 }
 
 function resultSummary(value) {
-  const kind = value.kind === 'search' ? 'Real-browser web search' : value.kind === 'view' ? 'Real-browser viewport' : value.kind === 'find' ? 'Real-browser in-page find' : 'Real-browser page'
   const img = value.image
+  const region = img.captureScope === 'full-page-content' && !img.fullPage
+  const engine = img.captureEngine === 'firefox-built-in-screenshot'
+    ? "Firefox's built-in Screenshot command (Save full page)"
+    : img.captureEngine === 'edge-web-capture'
+      ? "Microsoft Edge's built-in Web capture (Capture full page)"
+      : img.captureEngine || 'the browser'
+  const kind = value.kind === 'search' ? 'Real-browser web search'
+    : value.kind === 'view' ? (img.fullPage ? 'Browser full-page screenshot' : region ? 'Browser full-page screenshot region' : 'Real-browser viewport')
+      : value.kind === 'find' ? 'Real-browser in-page find' : 'Real-browser page'
+  let status
+  if (img.fullPage) {
+    status = `Full-page screenshot ${img.width}x${img.height}px, rendered and saved by ${engine}. Page content only, without browser tabs or toolbars. The plugin did not stitch it.${img.format ? ` Saved format: ${img.format}.` : ''}`
+  } else if (region) {
+    const px = img.regionPixels
+    status = `Region from the browser's saved full-page screenshot: output ${img.width}x${img.height}px from a ${img.pageWidth}x${img.pageHeight}px page, zoom ${img.zoom}x. Pixel box on the saved page: x=${px.x}, y=${px.y}, width=${px.width}, height=${px.height}.`
+  } else {
+    status = `Viewport screenshot ${img.width}x${img.height}px${img.captureScope === 'current-browser-window' ? ' including the browser window frame' : ''}.`
+  }
   const lines = [
     `${kind}: ${value.session.title || '(untitled)'}`,
-    `Browser: ${value.session.browser} at ${Math.round((value.pageScaleFactor || 1.30) * 100)}% default scale. `,
+    `Browser: ${value.session.browser} at ${Math.round((value.pageScaleFactor || 1.30) * 100)}% default scale. ${status}`,
   ]
-  lines[1] += `Viewport screenshot ${img.width}x${img.height}px.`
   if (value.kind === 'find' && value.match) {
     const m = value.match
     lines.push(`Find "${m.text}", occurrence ${m.occurrence} of ${m.totalAccessibleMatches} accessible match(es): ${m.highlighted ? 'scrolled into view and outlined in amber on the screenshot' : 'no visible outline could be placed'}.`)
@@ -207,9 +225,11 @@ function resultSummary(value) {
       for (const item of useful) lines.push(`- ${clip(item.title || '(untitled link)', 100)}: ${clip(item.url, 220)}`)
     }
   }
-  if (value.kind === 'view') lines.push('Use browser_view scroll up/down to move the live page, region to crop this screenshot, or zoom to enlarge its pixels. Use browser_find to jump to a phrase.')
-  else if (value.kind === 'find') lines.push('Inspect the outlined passage and nearby text. Use browser_view scroll up/down to read more, or browser_find with another phrase or occurrence.')
-  else lines.push('Use browser_fetch to open a result or URL, browser_view to scroll or crop, and browser_find to jump to specific text.')
+  if (value.kind === 'view' && region) lines.push('Inspect this region. Use browser_view with another region to inspect a different part of the saved full page; zoom enlarges only existing pixels. Use browser_view with scroll or browser_find to inspect the live viewport.')
+  else if (value.kind === 'view') lines.push('Inspect this viewport. browser_view with scroll moves the live page and returns another viewport screenshot; browser_find jumps to a passage. It includes the browser frame.')
+  else if (value.kind === 'find') lines.push('Inspect the outlined passage and nearby text. browser_find with another phrase or occurrence can show more. Use browser_view with region and optional zoom to inspect the saved full-page screenshot at source resolution; browser_view with scroll returns to the live viewport.')
+  else if (img.fullPage) lines.push('Read the full-page overview, then use browser_view with region percentages for detail at source resolution, or zoom to enlarge a region. Use browser_find to jump to a passage on the live page and browser_fetch to open a result or URL.')
+  else lines.push('Use browser_view to scroll or crop this viewport, browser_find to jump to text, and browser_fetch to open a result or URL.')
   return lines.join('\n')
 }
 
@@ -264,12 +284,15 @@ export function apply(ctx) {
     if (!path) throw new Error('Browser Search returned no screenshot')
     let data
     try { data = await readFile(path) } catch (error) { throw new Error(`Browser Search screenshot is unavailable: ${error.message}`) }
-    const attachment = await ctx.attachments.saveImage({ data: new Uint8Array(data), mediaType: 'image/png', name: `browser-${raw.kind || 'page'}.png` })
+    const mediaType = image.mediaType === 'image/jpeg' ? 'image/jpeg' : 'image/png'
+    const extension = mediaType === 'image/jpeg' ? 'jpg' : 'png'
+    const suffix = image.fullPage ? '-fullpage' : ''
+    const attachment = await ctx.attachments.saveImage({ data: new Uint8Array(data), mediaType, name: `browser-${raw.kind || 'page'}${suffix}.${extension}` })
     const result = {
       ok: true,
       kind: raw.kind,
       session: raw.session,
-      image: { mediaType: 'image/png', bytes: data.byteLength, ...image },
+      image: { ...image, mediaType, bytes: data.byteLength },
       results: raw.results || [],
       links: raw.links || [],
       clipboardUsed: false,
@@ -283,12 +306,13 @@ export function apply(ctx) {
 
   const searchTool = {
     name: 'browser_search',
-    description: 'Search Google in an installed Firefox, Edge or Chrome at 130% scale. Returns a viewport screenshot and a numbered list of results from the accessibility tree, including off-screen results. The first call asks the user for consent. Open a result with browser_fetch({result:N}); use browser_view to scroll or crop and browser_find to jump to text.',
+    description: "Search Google in an installed Firefox or Edge (or Chrome for viewport captures) at 130% device scale. Returns a genuine full-page screenshot rendered and saved by the browser itself, plus a numbered list of results from the accessibility tree, including off-screen results. Firefox uses its built-in Screenshot command (PNG); Edge uses its built-in Web capture (JPEG). No viewport stitching, DevTools, CDP, extension, script injection or clipboard. The first call asks the user for consent. Inspect parts with browser_view region or zoom, open a result with browser_fetch({result:N}), or locate text with browser_find.",
     parameters: {
       type: 'object',
       properties: {
         query: { type: 'string', minLength: 1, maxLength: 2000, description: 'Search query text.' },
         browser: browserProperty,
+        full_page: { type: 'boolean', default: true, description: 'Return the browser-native full-page screenshot (default true). Pass false for a viewport capture; required for Chrome.' },
       },
       required: ['query'],
       additionalProperties: false,
@@ -297,20 +321,21 @@ export function apply(ctx) {
     isConcurrencySafe: () => false,
     async execute(args, exec) {
       await ensureConsent(exec)
-      const value = await getHost().request({ op: 'search', query: args.query, browser: args.browser })
+      const value = await getHost().request({ op: 'search', query: args.query, browser: args.browser, full_page: args.full_page !== false })
       return await present(value)
     },
   }
 
   const fetchTool = {
     name: 'browser_fetch',
-    description: 'Open a page in the real browser at 130% scale and return a viewport screenshot. Pass result:N for a numbered result from the latest browser_search, or an absolute http(s) url for the address bar. Use browser_find to locate a phrase on a long page; browser_view scrolls the live viewport, crops the screenshot, or enlarges pixels. No clipboard is used.',
+    description: 'Open a page in the real browser at 130% device scale and return a full-page screenshot of its content without tabs or toolbars. Pass result:N for a numbered result from the latest browser_search, or an absolute http(s) url for the address bar. Firefox produces PNG with its built-in Screenshot command; Edge produces JPEG with its built-in Web capture. The browser renders the complete image; the plugin does not stitch viewports. Use browser_view region or zoom to inspect the saved full-page image, browser_find to locate live text, or full_page:false for a viewport capture. No clipboard is used.',
     parameters: {
       type: 'object',
       properties: {
         url: { type: 'string', minLength: 8, maxLength: 8192, description: 'Absolute http(s) URL to enter in the browser address bar.' },
         result: { type: 'integer', minimum: 1, maximum: 40, description: 'Number of a search result returned by the latest browser_search.' },
         browser: browserProperty,
+        full_page: { type: 'boolean', default: true, description: 'Return the browser-native full-page screenshot (default true). Pass false for a viewport capture; required for Chrome.' },
       },
       additionalProperties: false,
     },
@@ -326,22 +351,22 @@ export function apply(ctx) {
         try { parsed = new URL(args.url) } catch { throw new Error('url must be an absolute http(s) URL') }
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('url must use http or https')
       }
-      const value = await getHost().request(hasResult ? { op: 'fetch', result: args.result } : { op: 'fetch', url: args.url, browser: args.browser })
+      const value = await getHost().request(hasResult ? { op: 'fetch', result: args.result, full_page: args.full_page !== false } : { op: 'fetch', url: args.url, browser: args.browser, full_page: args.full_page !== false })
       return await present(value)
     },
   }
 
   const viewTool = {
     name: 'browser_view',
-    description: 'Move the live page or capture its current viewport. scroll accepts top, bottom, up or down; pages sets the number of steps for up or down. region crops the viewport screenshot with x_percent, y_percent, width_percent and height_percent; zoom from 1 to 4 enlarges pixels in the crop. Region percentages refer to the current viewport screenshot. With no arguments returns a fresh viewport screenshot. Use browser_find to locate specific text on long pages.',
+    description: "Inspect the browser's saved full-page screenshot or move the live viewport. Without scroll, region crops the saved full-page image (from the latest browser_search/browser_fetch), or the current viewport if no full-page image exists. Region uses x_percent, y_percent, width_percent and height_percent of that whole image. zoom from 1 to 4 enlarges pixels in the crop. With no arguments returns the whole saved full-page image, or a fresh viewport capture if none is stored. Passing scroll (top, bottom, up or down) and optional pages moves the live page and returns a viewport screenshot including the browser frame; region and zoom then apply to that viewport. browser_find locates text on the live page.",
     parameters: {
       type: 'object',
       properties: {
-        scroll: { type: 'string', enum: ['top', 'bottom', 'up', 'down'], description: 'Move the live page viewport before capturing.' },
+        scroll: { type: 'string', enum: ['top', 'bottom', 'up', 'down'], description: 'Move the live page viewport before capturing. Omit to inspect the saved full-page image.' },
         pages: { type: 'integer', minimum: 1, maximum: 50, description: 'Viewport steps for scroll up/down. Default 1.' },
         region: {
           type: 'object',
-          description: 'Optional crop of the current viewport screenshot.',
+          description: 'Optional crop of the saved full-page image, or of the live viewport when scroll is passed. Percentages are relative to the whole source image.',
           properties: {
             x_percent: { type: 'number', minimum: 0, maximum: 100 },
             y_percent: { type: 'number', minimum: 0, maximum: 100 },
@@ -350,7 +375,7 @@ export function apply(ctx) {
           },
           additionalProperties: false,
         },
-        zoom: { type: 'number', minimum: 1, maximum: 4, description: 'Raster enlargement factor for the captured region (default 1). This enlarges existing pixels; it is not browser page zoom.' },
+        zoom: { type: 'number', minimum: 1, maximum: 4, description: 'Raster enlargement factor for the cropped region (default 1). This enlarges existing pixels; it is not browser page zoom.' },
       },
       additionalProperties: false,
     },
@@ -365,7 +390,7 @@ export function apply(ctx) {
 
   const findTool = {
     name: 'browser_find',
-    description: 'Find text in the current page, scroll the live viewport to that passage and return a screenshot with the match outlined in amber. Works for passages far below the visible area. The accessibility tree only locates the text; no page script or DOM injection. If the phrase is absent, try a shorter root word or synonym. occurrence selects among repeated matches.',
+    description: 'Find text in the current page, scroll the live viewport to that passage and return a viewport screenshot with the match outlined in amber. Works for passages far below the visible area. The saved native full-page screenshot remains available to browser_view region. The accessibility tree only locates the text; no page script or DOM injection. If the phrase is absent, try a shorter root word or synonym. occurrence selects among repeated matches.',
     parameters: {
       type: 'object',
       properties: {

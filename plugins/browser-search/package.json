@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-browser-search",
-  "version": "0.3.0-alpha.3",
+  "version": "0.3.0-alpha.4",
   "private": true,
   "description": "Web search and page screenshots for DSH through an installed browser on Windows. Requires one-time user consent.",
   "type": "module",
