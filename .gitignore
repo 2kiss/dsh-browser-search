@@ -1,0 +1,15 @@
+# Local experiments, real browser profiles and captured test data
+.lab/
+
+# Build and packaging outputs (rebuild with npm pack / native/build.ps1)
+dist/
+*.tgz
+node_modules/
+
+# DSH dynamic-program scratch files
+.ptc-repl-*
+
+# OS/editor litter
+.DS_Store
+Thumbs.db
+*.log

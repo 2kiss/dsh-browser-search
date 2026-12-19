@@ -1,0 +1,43 @@
+{
+  "name": "@local/dsh-browser-search",
+  "version": "0.3.0-alpha.1",
+  "private": true,
+  "description": "Real-browser web search and page screenshots for DSH without focus theft, clipboard use, extensions, CDP, or page scripts",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./assets/icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib",
+    "native",
+    "locale/*.json",
+    "docs",
+    "assets/icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.3.0-rc.4"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-tool"
+      ]
+    }
+  },
+  "scripts": {
+    "build:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File native/build.ps1"
+  }
+}

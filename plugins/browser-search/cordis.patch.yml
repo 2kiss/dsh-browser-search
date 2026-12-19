@@ -1,0 +1,4 @@
+- insert:
+    - id: browser-search
+      name: "@local/dsh-browser-search"
+      config: {}
