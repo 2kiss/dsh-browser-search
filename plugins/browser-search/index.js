@@ -56,11 +56,11 @@ Search and reading
 - Default capture is automatic. browser_search and browser_fetch ask Firefox or Microsoft Edge to save the page with its own command: Firefox Screenshot, Save full page (PNG), or Edge Web capture, Capture full page (JPEG). Captures show page content only, without tabs or toolbars. The profile uses 130% page scale.
 - Automatic 2048px policy. When the saved screenshot fits within 2048px in both width and height, the whole image is returned. When it is larger on either side, the default result is not the full page: it is one bounded snapshot of at most 2048x2048px, cropped at 1:1 from the top-left corner. The text starts with "Browser snapshot (not the full page)" and gives the page size, the pixels shown and the next command. Treat it as partial and do not guess at unseen content.
 - For the rest of a snapshot, call browser_view({continuation: true}). It returns the next unseen tile of at most 2048x2048px from the same saved image, row by row, without repeating earlier tiles or capturing again. The pixel box for the next tile is in the "Next unseen part" line. When the result says the final tile was returned, you have seen the whole saved page. For a specific area instead, use browser_view({region:{x_percent,y_percent,width_percent,height_percent}, zoom}); percentages refer to the whole saved page and zoom 1 to 4 only enlarges existing pixels. For small text, prefer a tight region at zoom 1.
-- The whole page is opt-in. If you already know you need the complete page in one image, pass full_page:true to browser_search or browser_fetch. After a bounded snapshot, browser_view({full_page: true}) returns the whole saved original, including parts already seen. This is not recommended for unfamiliar sites whose size is unknown: tall images can be very large and may be scaled down for display. Use it when you know the page size, for example after viewing several pages from the same site. Pass full_page:false only when a live viewport capture with the browser frame is enough.
-- Read the attached screenshot before choosing the next action. The numbered results from browser_search come from the browser accessibility tree and include results below the visible area. Open one with browser_fetch({result:N}); numbers refer to the latest search. If none fits, change the query or open a known URL.
+- The whole page is opt-in. If you already know you need the complete page in one image, pass full_page:true to browser_search or browser_fetch. After a bounded snapshot, browser_view({full_page: true}) returns the whole saved original, including parts already seen. This is not recommended for unfamiliar sites whose size is unknown: tall images can be very large and may be scaled down for display. The host never shrinks a huge screenshot into an unreadable thumbnail. If a whole-page original exceeds safe single-attachment limits (16,000,000 pixels, 8192 px per side or 32 MiB), or if Firefox cannot finish its native full-page capture, the result stays usable and carries captureFallback:{used:true,kind,reason,message}: for an oversized saved original it returns a readable 1:1 bounded preview while keeping the unchanged full original for continuation and region reads; if native capture failed it returns a readable live viewport screenshot. Check captureFallback and continue with readable tiles or regions instead of claiming the whole image was attached. Use full_page when you know the page size, for example after viewing several pages from the same site. Pass full_page:false only when a live viewport capture with the browser frame is enough.
+- Read the attached screenshot before choosing the next action. The numbered results from browser_search are organic web results from the current Google results page, including results below the visible area. AI-overview citations, "Read more", translate controls, sitelinks and related-question fragments are excluded, so the numbers match the visible organic blocks. Open one with browser_fetch({result:N, browser:"firefox" | "edge"}); numbers refer to the latest search and the browser argument is honoured for result lookups too. The links and results lists describe only the active page document, never browser controls, hidden tabs or a previous page. A navigation failure returns ok:false with a structured navigation object (ok:false, kind, error code, httpStatus) and a diagnostic error-page screenshot; do not treat it as loaded content. If none fits, change the query or open a known URL.
 - Logical tabs use one live native tab. browser_search refreshes the search tab. browser_fetch opens a page in a new foreground tab and leaves the search results and earlier pages suspended without a renderer. Use browser_tabs({action:"list"}) to see ids, titles and URLs; browser_tabs({action:"select",tab:"<id>"}) brings a tab back (a suspended page reopens by URL and loads again) and browser_tabs({action:"close",tab:"<id>"}) removes it. At most 8 logical tabs are kept; the least recently used suspended one is dropped first. Prefer select only when an earlier tab is actually needed.
-- Efficiency: after about 30 seconds without live browser work the private browser hibernates: its whole process tree closes and releases RAM, while the saved original screenshot, cached results and logical tabs remain. Reads of the saved image (continuation, region, full_page:true) do not wake the browser. Only browser_find, scrolling, selecting a hibernated tab or a new search/fetch launches it again. A first request or one after hibernation can take longer to start; do not panic or duplicate it.
-- To jump to a passage on the live page, use browser_find({text, occurrence}). It scrolls there and returns a viewport screenshot with the match outlined in amber. Read the surrounding text. If the exact phrase is missing, try a shorter root word or synonym. browser_find leaves the saved screenshot and its continuation position intact.
+- Efficiency: after about 30 seconds without live browser work the private browser hibernates: its whole process tree closes and releases RAM, while the saved original screenshot, cached results and logical tabs remain. Reads of the saved image (continuation, region, full_page:true) do not wake the browser. Only browser_find, scrolling, selecting a hibernated tab or a new search/fetch launches it again. A first request or one after hibernation can take longer to start; do not panic or duplicate it. Waking the same tab with browser_find or scrolling keeps its saved original, cached metadata and continuation cursor intact. The diagnostic efficiency.hibernatedSinceLastRequest is true after a release and is cleared by the next successful live browser request; read-only and diagnostic calls do not clear it.
+- To jump to a passage on the live page, use browser_find({text, occurrence}). It scrolls there and returns a viewport screenshot with the match outlined in amber. Read the surrounding text. If the exact phrase is missing, try a shorter root word or synonym. browser_find leaves the saved screenshot and its continuation position intact, including when it wakes a hibernated tab.
 - browser_view with scroll (top, bottom, up or down) and optional pages moves the live viewport and returns a screenshot with the browser window frame. Without scroll, it reads the saved full-page image if there is one: whole if it fits within 2048px, otherwise the first bounded tile unless continuation, full_page:true, region or zoom is given. With no saved image it returns a fresh viewport. Only viewport screenshots include the browser frame and controls. The saved original lasts until the next search, navigation, browser reset or close.
 - Do not scroll through unrelated screens. On a large page, start with the automatic snapshot, then use continuation as needed, a known region, or browser_find. Do not request the whole page just in case.
 - Use only text you can read. Links, snippets, ads, AI summaries and unreadable areas do not establish page content. Cite the page you opened. If you hit a captcha, paywall, sign-in prompt or cookie wall, or the page is empty, report that instead of guessing.
@@ -342,6 +342,23 @@ function resultSummary(value) {
     `${kind}: ${value.session.title || '(untitled)'}`,
     `Browser: ${value.session.browser} at ${Math.round((value.pageScaleFactor || 1.30) * 100)}% default scale. ${status}`,
   ]
+  if (value.navigation) {
+    const nav = value.navigation
+    if (nav.ok === false) {
+      const code = nav.error ? ` (${nav.error})` : ''
+      lines.push(`Navigation failed${code}: the browser is showing its own error or an unreadable changing document, not a loaded page. Do not treat this screenshot or its links as page content.`)
+    } else if (nav.finalUrl) {
+      lines.push(`Loaded page: ${nav.finalUrl}`)
+    }
+  }
+  if (value.captureFallback?.used) {
+    const fallback = value.captureFallback
+    if (fallback.kind === 'bounded-preview') {
+      lines.push(`Whole-page attachment fallback: ${fallback.message} The saved original is ${fallback.originalWidth}x${fallback.originalHeight} px (${fallback.originalBytes} bytes). Read it in readable 1:1 tiles with browser_view({continuation: true}), or read a specific area with region.`)
+    } else {
+      lines.push(`Full-page capture fallback: ${fallback.message} This is a readable live viewport screenshot, not a downscaled page thumbnail. Use browser_view({scroll: ...}) or browser_find on the live page.`)
+    }
+  }
   if (value.tab) {
     const state = value.tab.state === 'live'
       ? 'live'
@@ -355,7 +372,7 @@ function resultSummary(value) {
     lines.push(`Find "${m.text}", occurrence ${m.occurrence} of ${m.totalAccessibleMatches} accessible matches: ${m.highlighted ? 'scrolled into view and outlined in amber on the screenshot' : 'no visible outline was drawn'}.`)
   }
   if (value.results?.length) {
-    lines.push('Results from the browser accessibility tree (Google redirect URLs are hidden). Open one with browser_fetch({result:N}):')
+    lines.push('Organic results from the current Google results page (Google redirect URLs are hidden; AI overview citations, sitelinks, related questions and other auxiliary links are excluded). Open one with browser_fetch({result:N}):')
     for (const item of value.results) lines.push(`[${item.result}] ${clip(item.title, 240)}`)
   } else if (value.links?.length) {
     const useful = value.links.filter((item) => {
@@ -506,7 +523,7 @@ export function apply(ctx) {
     const suffix = image.continuation ? '-continuation' : image.snapshot ? '-snapshot' : image.fullPage ? '-fullpage' : ''
     const attachment = await ctx.attachments.saveImage({ data: new Uint8Array(data), mediaType, name: `browser-${raw.kind || 'page'}${suffix}.${extension}` })
     const result = {
-      ok: true,
+      ok: raw.ok !== false && raw.navigation?.ok !== false,
       kind: raw.kind,
       session: raw.session,
       image: { ...image, mediaType, bytes: data.byteLength },
@@ -519,6 +536,8 @@ export function apply(ctx) {
       attachment,
       resources: raw.resources,
     }
+    if (raw.navigation) result.navigation = raw.navigation
+    if (raw.captureFallback) result.captureFallback = raw.captureFallback
     if (raw.inputMethod) result.inputMethod = raw.inputMethod
     if (raw.match) result.match = raw.match
     if (raw.tab) result.tab = raw.tab
@@ -529,7 +548,7 @@ export function apply(ctx) {
 
   const searchTool = {
     name: 'browser_search',
-    description: 'Search Google in an installed Firefox or Microsoft Edge at 130% scale. Returns a screenshot saved by the browser itself and numbered results from the accessibility tree, including off-screen results. Pages that fit within 2048x2048 px come back whole; larger pages return one bounded snapshot marked not the full page, with a command to continue. Set full_page to request the whole page or false for a live viewport capture with the browser frame. The first call asks for consent. Open a result with browser_fetch({result:N}), read more of a snapshot with browser_view({continuation: true}), or locate text on the live page with browser_find.',
+    description: 'Search Google in an installed Firefox or Microsoft Edge at 130% scale. Returns a screenshot saved by the browser itself and numbered organic web results in visible order, including off-screen results; AI-overview citations, Read more, translate controls, sitelinks and related questions are excluded. Pages that fit within 2048x2048 px come back whole; larger pages return one bounded snapshot marked not the full page, with a command to continue. Set full_page to request the whole page or false for a live viewport capture with the browser frame. The first call asks for consent. Open a result with browser_fetch({result:N}), read more of a snapshot with browser_view({continuation: true}), or locate text on the live page with browser_find.',
     parameters: {
       type: 'object',
       properties: {
@@ -553,7 +572,7 @@ export function apply(ctx) {
 
   const fetchTool = {
     name: 'browser_fetch',
-    description: 'Open a page in the installed browser at 130% scale. Pass result:N for a numbered result from the latest browser_search, or an absolute http(s) url. Firefox or Microsoft Edge saves the screenshot with its own Screenshot or Web capture command. Pages that fit within 2048x2048 px come back whole; larger pages return one bounded snapshot marked not the full page. Continue with browser_view({continuation: true}) or request the whole page with full_page: true. Pass full_page: false for a live viewport capture with the browser frame.',
+    description: 'Open a page in the installed browser at 130% scale. Pass result:N for a numbered organic result from the latest browser_search, or an absolute http(s) url; browser is honoured for both forms. Firefox or Microsoft Edge saves the screenshot with its own Screenshot or Web capture command. Pages that fit within 2048x2048 px come back whole; larger pages return one bounded snapshot marked not the full page. Continue with browser_view({continuation: true}) or request the whole page with full_page: true. Pass full_page: false for a live viewport capture with the browser frame. A network-error page is returned as ok:false with a structured navigation failure code and a diagnostic screenshot; only the active document contributes links and results.',
     parameters: {
       type: 'object',
       properties: {
@@ -576,7 +595,7 @@ export function apply(ctx) {
         try { parsed = new URL(args.url) } catch { throw new Error('url must be an absolute http(s) URL') }
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('url must use http or https')
       }
-      const request = hasResult ? { op: 'fetch', result: args.result } : { op: 'fetch', url: args.url, browser: args.browser }
+      const request = hasResult ? { op: 'fetch', result: args.result, browser: args.browser } : { op: 'fetch', url: args.url, browser: args.browser }
       if (typeof args.full_page === 'boolean') request.full_page = args.full_page
       const value = await getHost().request(request, exec?.signal)
       return await present(value)
@@ -585,14 +604,14 @@ export function apply(ctx) {
 
   const viewTool = {
     name: 'browser_view',
-    description: "Inspect the saved browser screenshot from the latest browser_search or browser_fetch, continue a bounded snapshot, or move the live viewport. With no arguments it returns the saved page whole if it fits within 2048x2048 px, otherwise only the first bounded tile; with no saved image it returns a fresh viewport. continuation: true returns the next unseen tile of at most 2048x2048 px from the saved original, row by row, without repeating earlier tiles. full_page: true returns the whole saved original, including parts already seen; it can be very large and is not recommended for unfamiliar sites. region crops the saved page by x_percent, y_percent, width_percent and height_percent; zoom from 1 to 4 enlarges existing pixels and is not browser page zoom. Passing scroll (top, bottom, up or down) and optional pages moves the live page and returns a viewport screenshot with the browser frame; region and zoom then apply to that viewport. Use browser_find to locate text on the live page.",
+    description: "Inspect the saved browser screenshot from the latest browser_search or browser_fetch, continue a bounded snapshot, or move the live viewport. With no arguments it returns the saved page whole if it fits within 2048x2048 px, otherwise only the first bounded tile; with no saved image it returns a fresh viewport. continuation: true returns the next unseen tile of at most 2048x2048 px from the saved original, row by row, without repeating earlier tiles. full_page: true returns the whole saved original, including parts already seen; it can be very large and is not recommended for unfamiliar sites. If the original exceeds safe single-attachment limits, the host never returns an unreadable downscaled thumbnail: it returns the first readable 1:1 bounded tile instead, sets captureFallback.used:true, keeps the unchanged original for continuation and source-resolution region reads, and advances the continuation cursor to the next unseen tile. region crops the saved page by x_percent, y_percent, width_percent and height_percent; zoom from 1 to 4 enlarges existing pixels and is not browser page zoom. Passing scroll (top, bottom, up or down) and optional pages moves the live page and returns a viewport screenshot with the browser frame; region and zoom then apply to that viewport. Use browser_find to locate text on the live page.",
     parameters: {
       type: 'object',
       properties: {
         scroll: { type: 'string', enum: ['top', 'bottom', 'up', 'down'], description: 'Move the live viewport before capturing. Omit to read the saved full-page image.' },
         pages: { type: 'integer', minimum: 1, maximum: 50, description: 'Number of viewport steps for scroll up or down. Default 1.' },
         continuation: { type: 'boolean', description: 'Return the next unseen tile from the saved original, up to 2048x2048 px, row by row. Only after a bounded snapshot of a large page. Each call advances until the final tile; earlier tiles are not repeated and no new capture is made. Cannot be combined with scroll, full_page: true, region or zoom.' },
-        full_page: { type: 'boolean', description: 'Return the whole saved original in one attachment even if it is larger than 2048x2048 px. Includes parts already seen and can be very large, so it is not recommended for unfamiliar sites. Cannot be combined with scroll, continuation: true, region or zoom; false has no effect.' },
+        full_page: { type: 'boolean', description: 'Return the whole saved original in one attachment even if it is larger than 2048x2048 px. Includes parts already seen and can be very large, so it is not recommended for unfamiliar sites. If the original exceeds safe single-attachment limits, the host returns a readable 1:1 bounded preview marked captureFallback instead of an unreadable downscaled thumbnail; the unchanged saved original stays available for continuation and source-resolution region reads. Cannot be combined with scroll, continuation: true, region or zoom; false has no effect.' },
         region: {
           type: 'object',
           description: 'Optional crop of the saved full-page image, or of the live viewport when scroll is passed. Percentages are relative to the whole source image.',
@@ -625,7 +644,7 @@ export function apply(ctx) {
 
   const findTool = {
     name: 'browser_find',
-    description: 'Find text on the live page, scroll it into view and return a viewport screenshot with the match outlined in amber. Works for passages far below the visible area and leaves the saved full-page screenshot intact for browser_view region and continuation. The text is located through the accessibility tree, without page scripts. If the phrase is missing, try a shorter root word or synonym. occurrence selects among repeated matches.',
+    description: 'Find text on the live page, scroll it into view and return a viewport screenshot with the match outlined in amber. Works for passages far below the visible area and leaves the saved full-page screenshot, cached metadata and continuation cursor intact for browser_view region and continuation, including when it wakes a hibernated tab. The text is located through the accessibility tree, without page scripts. If the phrase is missing, try a shorter root word or synonym. occurrence selects among repeated matches.',
     parameters: {
       type: 'object',
       properties: {

@@ -119,14 +119,24 @@ namespace BrowserSearch.Host
         // If Firefox's Screenshot preview has not appeared by then, the page
         // was probably still changing when the panel opened. Treat that as a
         // failed attempt so the fetch can retry once in a fresh browser.
-        private const int FirefoxPreviewTimeoutMs = 15000;
+        // A huge page can take longer than the old 15-second preview limit.
+        // The per-request budget and the retry/fallback paths still bound it.
         private const double DefaultPageScale = 1.30;
         private const int DefaultIdleHibernateMs = 30000;
         private const int DefaultMemoryBudgetMb = 2048;
         private const int DefaultMaxTabs = 8;
+        // Limits for one whole-page attachment. An original above a limit is
+        // not downscaled or sent as an unreadable thumbnail: the result falls
+        // back to a readable 1:1 bounded preview and keeps the original on disk.
+        private const int WholeAttachmentMaxDimension = 8192;
+        private const long WholeAttachmentMaxBytes = 32L * 1024 * 1024;
         private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CLOSE = 0x0010;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
+        // The environment override exists for deterministic fallback tests.
+        private static readonly int FirefoxPreviewTimeoutMs = ReadEnvInt("DSH_BROWSER_SEARCH_FIREFOX_PREVIEW_TIMEOUT_MS", 45000, 1, 60000);
+        // Lowerable in tests; the default matches a single 64-megapixel image.
+        private static readonly long WholeAttachmentMaxPixels = ReadEnvInt("DSH_BROWSER_SEARCH_WHOLE_IMAGE_MAX_PIXELS", 16000000, 100000, 1000000000);
         private static string dataDir, desktopName;
         private static IntPtr desktop;
         private static BrowserSession active;
@@ -149,13 +159,16 @@ namespace BrowserSearch.Host
         private static readonly Stopwatch RequestTimer = new Stopwatch();
         private static readonly List<string> TimingMarks = new List<string>();
         private static long LastTimingMark;
+        private static long RequestElapsedOffset;
         // Efficiency policy. -1 for the idle timeout disables automatic
         // hibernation; 0 closes the private browser after every answered request.
         private static readonly int IdleHibernateMs = ReadEnvInt("DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS", DefaultIdleHibernateMs, -1, 3600000);
         private static readonly long MemoryBudgetBytes = (long)ReadEnvInt("DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB", DefaultMemoryBudgetMb, 0, 262144) * 1024L * 1024L;
         private static readonly int MaxTabs = ReadEnvInt("DSH_BROWSER_SEARCH_MAX_TABS", DefaultMaxTabs, 2, 64);
         private static string lastBrowser;
-        private static bool everHibernated;
+        // True when a release happened after the most recent successful live
+        // browser request. Read-only views and diagnostic calls leave it alone.
+        private static bool hibernatedSinceLastLiveRequest;
         private static Dictionary<string, object> lastHibernate;
         // Logical tabs. Only the foreground tab ever has a native browser
         // renderer (currentTab when active != null). Every other tab is a
@@ -171,7 +184,17 @@ namespace BrowserSearch.Host
         private static LogicalTab currentTab;
         private static int nextPageTabNumber = 1;
 
-        private static void BeginTiming() { RequestTimer.Restart(); TimingMarks.Clear(); LastTimingMark = 0; }
+        private static void BeginTiming() { RequestTimer.Restart(); RequestElapsedOffset = 0; TimingMarks.Clear(); LastTimingMark = 0; }
+        // A readable viewport fallback after a failed native capture gets its
+        // own bounded budget. Keep counting the time already spent in the
+        // response so durationMs still describes the whole tool call.
+        private static void RestartBudgetForRecovery()
+        {
+            RequestElapsedOffset += RequestTimer.ElapsedMilliseconds;
+            RequestTimer.Restart();
+            TimingMarks.Clear();
+            LastTimingMark = 0;
+        }
         private static void MarkTiming(string label)
         {
             long now = RequestTimer.ElapsedMilliseconds;
@@ -300,7 +323,7 @@ namespace BrowserSearch.Host
                     res["error"] = ex.GetType().Name;
                     res["message"] = ex.Message;
                 }
-                res["durationMs"] = RequestTimer.ElapsedMilliseconds;
+                res["durationMs"] = RequestElapsedOffset + RequestTimer.ElapsedMilliseconds;
                 Console.WriteLine(Json.Serialize(res));
                 Console.Out.Flush();
                 if (quit) break;
@@ -308,8 +331,13 @@ namespace BrowserSearch.Host
                 // calls (ping, tabs list, close of a suspended tab) and reads
                 // of a saved screenshot must not keep a hot browser alive.
                 object usedLive;
-                if (active != null && res.TryGetValue("usedLiveBrowser", out usedLive) && usedLive is bool && (bool)usedLive)
+                bool successfulLiveWork = active != null && res.TryGetValue("usedLiveBrowser", out usedLive) && usedLive is bool && (bool)usedLive
+                    && res.TryGetValue("ok", out usedLive) && usedLive is bool && (bool)usedLive;
+                if (successfulLiveWork)
+                {
                     idleSince = DateTime.UtcNow;
+                    hibernatedSinceLastLiveRequest = false;
+                }
                 if (hibernateAfterResponse && active != null) HibernateBrowser("memory-budget");
             }
             CloseBrowser();
@@ -464,7 +492,7 @@ namespace BrowserSearch.Host
                 { "idleHibernateDisabled", IdleHibernateMs < 0 },
                 { "hibernateAfterEveryRequest", IdleHibernateMs == 0 },
                 { "configEnvironment", new[] { "DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS", "DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB", "DSH_BROWSER_SEARCH_MAX_TABS" } },
-                { "hibernatedSinceLastRequest", everHibernated },
+                { "hibernatedSinceLastRequest", hibernatedSinceLastLiveRequest },
                 { "lastHibernate", lastHibernate }
             };
         }
@@ -523,6 +551,13 @@ namespace BrowserSearch.Host
                 "user_pref(\"toolkit.telemetry.enabled\", false);",
                 "user_pref(\"browser.tabs.warnOnClose\", false);",
                 "user_pref(\"signon.rememberSignons\", false);",
+                // Firefox's own "screenshot was cropped because it was too
+                // large" warning must stay inside the non-displayed desktop.
+                // With the Windows system backend it becomes a real toast on
+                // the user's desktop even though this is a temporary private
+                // profile. Keep native alerts in-process instead.
+                "user_pref(\"alerts.useSystemBackend\", false);",
+                "user_pref(\"alerts.useSystemBackend.windows.notificationserver.enabled\", false);",
                 "user_pref(\"browser.startup.page\", 0);",
                 "user_pref(\"browser.sessionstore.resume_from_crash\", false);",
                 "user_pref(\"browser.sessionstore.max_resumed_crashes\", 0);",
@@ -732,8 +767,15 @@ namespace BrowserSearch.Host
         {
             requested = ResolveBrowserName(requested);
             if (active != null && active.browser == requested && Native.IsWindow(active.hwnd)) return active;
-            CloseBrowser();
-            MarkTiming("closeOld");
+            // Switching or waking the browser only releases its process tree.
+            // A new search or navigation clears the saved page at its entry
+            // point; browser_find and scrolling must keep the original image,
+            // continuation cursor and cached metadata of the same tab.
+            if (active != null)
+            {
+                ReleaseBrowserProcess(false);
+                MarkTiming("closeOld");
+            }
             BrowserSession started = StartBrowser(requested, requested, initialUrl);
             MarkTiming("startup");
             return started;
@@ -1034,7 +1076,7 @@ namespace BrowserSearch.Host
             long stableSince = 0;
             while (sw.ElapsedMilliseconds < maxMs && !BudgetExpired())
             {
-                int count = Results(s.hwnd).Count;
+                int count = OrganicResultCount(s);
                 if (count != lastCount)
                 {
                     if (debugTiming) Console.Error.WriteLine("SEARCH_RESULTS " + sw.ElapsedMilliseconds.ToString(Inv) + "ms count=" + count);
@@ -1117,12 +1159,19 @@ namespace BrowserSearch.Host
                     CacheSearchResults(res);
                     return described;
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
                     // A transient native preview failure closed the browser. Retry
                     // the same search once from a fresh browser when budget allows.
-                    if (attempt >= 1 || active != null || BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs / 2) throw;
-                    MarkTiming("searchCaptureRetry");
+                    bool canRetry = attempt < 1 && active == null && !BudgetExpired() && RequestTimer.ElapsedMilliseconds < RequestBudgetMs / 2;
+                    if (canRetry)
+                    {
+                        MarkTiming("searchCaptureRetry");
+                        continue;
+                    }
+                    Dictionary<string, object> fallback = DescribeFallbackAfterCaptureFailure(searchUrl, requested, req, res, "search", ex, FindTab("search"));
+                    CacheSearchResults(fallback);
+                    return fallback;
                 }
             }
         }
@@ -1237,13 +1286,18 @@ namespace BrowserSearch.Host
                     MarkTiming("describe");
                     return described;
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
                     // A failed native capture closes the private browser. If
                     // enough of the request budget remains, open the same URL
                     // once in a fresh browser instead of making the user retry.
-                    if (!allowRetry || attempt >= 1 || active != null || BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs / 2) throw;
-                    MarkTiming("captureRetry");
+                    bool canRetry = allowRetry && attempt < 1 && active == null && !BudgetExpired() && RequestTimer.ElapsedMilliseconds < RequestBudgetMs / 2;
+                    if (canRetry)
+                    {
+                        MarkTiming("captureRetry");
+                        continue;
+                    }
+                    return DescribeFallbackAfterCaptureFailure(uri.AbsoluteUri, requested, req, res, "fetch", ex, currentTab);
                 }
             }
         }
@@ -1260,7 +1314,7 @@ namespace BrowserSearch.Host
                 {
                     string before = TitleOf(current.hwnd);
                     LogicalTab previous = currentTab;
-                    if (InvokeResult(current.hwnd, resultIndex, true))
+                    if (InvokeResult(current, resultIndex, true))
                     {
                         LogicalTab pageTab = CreatePageTab(CachedResultUrl(resultIndex) ?? "", current.browser);
                         MarkTiming("invokeResult");
@@ -1287,14 +1341,20 @@ namespace BrowserSearch.Host
                                 MarkTiming("describe");
                                 return opened;
                             }
-                            catch (Exception)
+                            catch (Exception ex)
                             {
                                 // The host closed this browser after a failed native
                                 // capture. Open the destination directly once in a
                                 // fresh browser rather than failing the whole call.
-                                if (active != null || reached == null || BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs / 2) throw;
-                                MarkTiming("resultCaptureRetry");
-                                return FetchUrl(reached, requested, req, res, false, pageTab);
+                                string destination = reached ?? CachedResultUrl(resultIndex);
+                                if (destination == null) throw;
+                                if (active == null && reached != null && !BudgetExpired() && RequestTimer.ElapsedMilliseconds < RequestBudgetMs / 2)
+                                {
+                                    MarkTiming("resultCaptureRetry");
+                                    return FetchUrl(reached, requested, req, res, false, pageTab);
+                                }
+                                MarkTiming("resultCaptureFallback");
+                                return DescribeFallbackAfterCaptureFailure(destination, requested, req, res, "fetch", ex, pageTab);
                             }
                         }
                         catch (Exception)
@@ -1394,7 +1454,7 @@ namespace BrowserSearch.Host
             throw new ArgumentException("Unknown browser_tabs action \"" + action + "\". Use list, select or close.");
         }
 
-        private static Dictionary<string, object> Describe(BrowserSession s, Dictionary<string, object> req, Dictionary<string, object> res, string kind)
+        private static Dictionary<string, object> Describe(BrowserSession s, Dictionary<string, object> req, Dictionary<string, object> res, string kind, string captureFailure = null)
         {
             res["kind"] = kind;
             res["usedLiveBrowser"] = true;
@@ -1402,7 +1462,22 @@ namespace BrowserSearch.Host
             res["clipboardUsed"] = false;
             res["inputMethod"] = "Windows UI Automation native value pattern + posted Enter";
             res["pageScaleFactor"] = DefaultPageScale;
-            if (!Has(req, "capture") || Convert.ToBoolean(req["capture"]))
+            if (captureFailure != null)
+            {
+                // Native full-page rendering failed even after the retry. Keep
+                // the model's screenshot readable at 1:1 and report the
+                // fallback explicitly instead of surfacing a red tool error.
+                res["image"] = Capture(s, req);
+                res["captureFallback"] = new Dictionary<string, object>
+                {
+                    { "used", true }, { "kind", "live-viewport" }, { "reason", "native-capture-failed" },
+                    { "message", "The browser's native full-page screenshot was unavailable. A readable live viewport screenshot is returned instead; no full-page original was saved for this page." },
+                    { "requestedFullPage", Has(req, "full_page") && Convert.ToBoolean(req["full_page"]) },
+                    { "nativeError", captureFailure }
+                };
+                MarkTiming("viewportFallback");
+            }
+            else if (!Has(req, "capture") || Convert.ToBoolean(req["capture"]))
             {
                 if (Has(req, "full_page") && !Convert.ToBoolean(req["full_page"]))
                 {
@@ -1419,6 +1494,13 @@ namespace BrowserSearch.Host
                         // default. The rest stays in the saved file for continuation.
                         res["image"] = CaptureBoundedSnapshot("auto-snapshot", true);
                     }
+                    else if (explicitFull && WholeAttachmentOmittedInfo() != null)
+                    {
+                        // Do not create an unreadable thumbnail. Return the first
+                        // readable tile at 1:1 and keep the full original saved.
+                        res["image"] = CaptureBoundedSnapshot("bounded-fallback", true);
+                        res["captureFallback"] = WholeAttachmentOmittedInfo();
+                    }
                     else
                     {
                         native["selection"] = explicitFull ? "explicit-full" : "auto-full";
@@ -1428,25 +1510,80 @@ namespace BrowserSearch.Host
                     MarkTiming("snapshotCrop");
                 }
             }
-            List<Dictionary<string, object>> links, results;
-            CollectPageData(s.hwnd, out links, out results);
-            MarkTiming("links");
-            res["links"] = links;
-            res["results"] = results;
-            MarkTiming("results");
-            storedSessionBrowser = s.browser;
-            storedSessionTitle = TitleOf(s.hwnd);
-            storedLinks = links;
-            storedResults = results;
+            PageSnapshot snapshot = ReadStablePageSnapshot(s, 3000);
+            MarkTiming("pageData");
+            if (snapshot != null)
+            {
+                res["links"] = snapshot.Links;
+                res["results"] = snapshot.Results;
+                res["navigation"] = NavigationInfo(snapshot);
+                storedSessionBrowser = s.browser;
+                storedSessionTitle = snapshot.WindowTitle;
+                storedLinks = snapshot.Links;
+                storedResults = snapshot.Results;
+                if (currentTab != null)
+                {
+                    currentTab.browser = s.browser;
+                    currentTab.title = storedSessionTitle;
+                    currentTab.resultCount = snapshot.Results.Count;
+                    currentTab.lastUsedUtc = DateTime.UtcNow;
+                    AttachTabMetadata(res);
+                }
+            }
+            else
+            {
+                // The current Document changed or stayed unreadable. Returning
+                // an empty list is safer than caching nodes from an earlier
+                // page; the next live request retries the metadata read.
+                res["links"] = new List<Dictionary<string, object>>();
+                res["results"] = new List<Dictionary<string, object>>();
+                res["navigation"] = new Dictionary<string, object>
+                {
+                    { "ok", false }, { "kind", "unstable-document" }, { "error", "DOCUMENT_CHANGED_DURING_READ" },
+                    { "title", TitleOf(s.hwnd) }, { "httpStatus", null }
+                };
+                storedSessionBrowser = null;
+                storedSessionTitle = null;
+                storedLinks = new List<Dictionary<string, object>>();
+                storedResults = new List<Dictionary<string, object>>();
+                if (currentTab != null)
+                {
+                    currentTab.title = TitleOf(s.hwnd);
+                    currentTab.resultCount = 0;
+                    currentTab.lastUsedUtc = DateTime.UtcNow;
+                    AttachTabMetadata(res);
+                }
+            }
+            return res;
+        }
+
+        // Reopen the same URL in a fresh private browser after all native
+        // capture attempts failed, then return a readable live viewport. This
+        // path is for pages too large or slow for the browser's own full-page
+        // renderer; ordinary transient failures still succeed on retry.
+        private static Dictionary<string, object> DescribeFallbackAfterCaptureFailure(string url, string requested, Dictionary<string, object> req, Dictionary<string, object> res, string kind, Exception failure, LogicalTab targetTab)
+        {
+            RestartBudgetForRecovery();
+            MarkTiming("captureFallbackRecovery");
+            LogicalTab tab = targetTab ?? currentTab;
+            if (tab != null)
+            {
+                currentTab = tab;
+                tab.url = url;
+                tab.title = "Loading…";
+                tab.lastUsedUtc = DateTime.UtcNow;
+            }
+            BrowserSession s = EnsureBrowser(requested, url);
+            if (s.browser == "firefox") WaitForPageSettled(s, 12000, false);
+            else WaitForStableTitle(s, 7000, 180);
+            BudgetSleep(180);
             if (currentTab != null)
             {
                 currentTab.browser = s.browser;
-                currentTab.title = storedSessionTitle;
-                currentTab.resultCount = results.Count;
-                currentTab.lastUsedUtc = DateTime.UtcNow;
-                AttachTabMetadata(res);
+                string landed = HttpUrlFromAddress(ReadAddress(s));
+                if (landed != null) currentTab.url = landed;
             }
-            return res;
+            return Describe(s, req, res, kind, failure.Message);
         }
 
         private static void ClearStoredFullPage()
@@ -1622,6 +1759,7 @@ namespace BrowserSearch.Host
             MarkTiming("ffDownloadInvoke");
 
             SavedNativeImage saved = WaitForNativeImage(nativeDir, before, 60000);
+            if (saved == null) throw new TimeoutException("Firefox did not finish saving its full-page screenshot before the request budget expired");
             MarkTiming("ffFileSaved");
             WaitForPendingUia(3500);
             MarkTiming("uiaDrained");
@@ -1720,6 +1858,7 @@ namespace BrowserSearch.Host
             MarkTiming("edgeSaveInvoke");
 
             SavedNativeImage saved = WaitForNativeImage(nativeDir, before, 60000);
+            if (saved == null) throw new TimeoutException("Edge did not finish saving its full-page screenshot before the request budget expired");
             MarkTiming("edgeFileSaved");
             if (!CloseEdgeCaptureEditor(s)) throw new InvalidOperationException("Edge saved the capture, but its Web capture editor did not close");
             MarkTiming("edgeEditorClosed");
@@ -1741,9 +1880,11 @@ namespace BrowserSearch.Host
             }
             catch (Exception ex)
             {
-                // A failed capture can leave an editor or dialog open. Close this
-                // browser instance so the next call starts fresh.
-                CloseBrowser(BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs - 350);
+                // A failed capture can leave an editor or dialog open. Release
+                // this browser instance so the next call starts fresh, but do
+                // not erase a previously saved original of the same tab. New
+                // searches and navigations already cleared their old original.
+                ReleaseBrowserProcess(BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs - 350);
                 throw new InvalidOperationException("The browser's native full-page screenshot failed: " + ex.Message + (asyncUiaError != null ? " Background UI action: " + asyncUiaError : ""), ex);
             }
         }
@@ -1757,8 +1898,18 @@ namespace BrowserSearch.Host
             res["session"] = SessionInfo(s);
             res["clipboardUsed"] = false;
             res["pageScaleFactor"] = DefaultPageScale;
-            res["image"] = CaptureNativeFullPage(s);
-            ((Dictionary<string, object>)res["image"])["selection"] = "explicit-full";
+            Dictionary<string, object> full = CaptureNativeFullPage(s);
+            Dictionary<string, object> omitted = WholeAttachmentOmittedInfo();
+            if (omitted != null)
+            {
+                res["image"] = CaptureBoundedSnapshot("bounded-fallback", true);
+                res["captureFallback"] = omitted;
+            }
+            else
+            {
+                full["selection"] = "explicit-full";
+                res["image"] = full;
+            }
             AttachLivePageData(s, res);
             AttachTabMetadata(res);
             return res;
@@ -1858,7 +2009,7 @@ namespace BrowserSearch.Host
             if (string.IsNullOrEmpty(storedFullPagePath) || !File.Exists(storedFullPagePath))
                 throw new InvalidOperationException("No saved browser-native full-page screenshot is available. Run browser_search or browser_fetch first.");
             string format = storedFullPageMediaType == "image/jpeg" ? "JPEG" : "PNG";
-            return new Dictionary<string, object>
+            var whole = new Dictionary<string, object>
             {
                 { "path", storedFullPagePath }, { "width", storedFullPageWidth }, { "height", storedFullPageHeight },
                 { "sourceWidth", storedFullPageWidth }, { "sourceHeight", storedFullPageHeight },
@@ -1867,6 +2018,34 @@ namespace BrowserSearch.Host
                 { "fullPage", true }, { "contentOnly", true }, { "captureScope", "full-page-content" },
                 { "captureEngine", storedFullPageEngine }, { "browserNative", true }, { "stitchedByHost", false },
                 { "highlighted", false }, { "selection", selection }, { "defaultLimitPx", SnapshotLimitPx }
+            };
+            return whole;
+        }
+
+        // A runtime accepts only a bounded image. If the native original is
+        // above those limits, do not shrink it into an unreadable thumbnail:
+        // return a readable 1:1 tile instead, while leaving the original intact
+        // for continuation and region reads.
+        private static Dictionary<string, object> WholeAttachmentOmittedInfo()
+        {
+            if (storedFullPageWidth <= 0 || storedFullPageHeight <= 0 || string.IsNullOrEmpty(storedFullPagePath) || !File.Exists(storedFullPagePath)) return null;
+            int originalWidth = storedFullPageWidth, originalHeight = storedFullPageHeight;
+            long pixels = (long)originalWidth * originalHeight;
+            long bytes;
+            try { bytes = new FileInfo(storedFullPagePath).Length; } catch { bytes = 0; }
+            string reason = null;
+            if (pixels > WholeAttachmentMaxPixels) reason = "whole-image-pixel-limit";
+            else if (originalWidth > WholeAttachmentMaxDimension || originalHeight > WholeAttachmentMaxDimension) reason = "whole-image-dimension-limit";
+            else if (bytes > WholeAttachmentMaxBytes) reason = "whole-image-byte-limit";
+            if (reason == null) return null;
+            return new Dictionary<string, object>
+            {
+                { "used", true }, { "kind", "bounded-preview" }, { "reason", reason },
+                { "message", "The native whole-page original is too large for one attachment. A readable 1:1 bounded preview is returned instead; the saved original is unchanged." },
+                { "requestedFullPage", true },
+                { "originalWidth", originalWidth }, { "originalHeight", originalHeight }, { "originalBytes", bytes },
+                { "originalFormat", storedFullPageMediaType == "image/jpeg" ? "JPEG" : "PNG" },
+                { "maxPixels", WholeAttachmentMaxPixels }, { "maxDimension", WholeAttachmentMaxDimension }, { "maxBytes", WholeAttachmentMaxBytes }
             };
         }
 
@@ -2002,10 +2181,21 @@ namespace BrowserSearch.Host
                 res["pageScaleFactor"] = DefaultPageScale;
                 if (wantsFull)
                 {
-                    Dictionary<string, object> whole = StoredFullPageResult("explicit-full");
-                    nextContinuationX = -1;
-                    nextContinuationY = -1;
-                    res["image"] = whole;
+                    Dictionary<string, object> omitted = WholeAttachmentOmittedInfo();
+                    if (omitted != null)
+                    {
+                        // Keep the original and cursor. The caller gets the first
+                        // readable 1:1 tile and can continue from where it ends.
+                        res["image"] = CaptureBoundedSnapshot("bounded-fallback", true);
+                        res["captureFallback"] = omitted;
+                    }
+                    else
+                    {
+                        Dictionary<string, object> whole = StoredFullPageResult("explicit-full");
+                        nextContinuationX = -1;
+                        nextContinuationY = -1;
+                        res["image"] = whole;
+                    }
                 }
                 else if (wantsContinuation)
                 {
@@ -2164,25 +2354,7 @@ namespace BrowserSearch.Host
             var docWatch = Stopwatch.StartNew();
             while (doc == null && docWatch.ElapsedMilliseconds < 1800 && !BudgetExpired())
             {
-                try
-                {
-                    AutomationElement lookupRoot = AutomationElement.FromHandle(s.hwnd);
-                    var docs = lookupRoot.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
-                    double bestArea = -1;
-                    foreach (AutomationElement d in docs)
-                    {
-                        try
-                        {
-                            if (d.Current.IsOffscreen) continue;
-                            var r = d.Current.BoundingRectangle;
-                            if (!ValidRect(r)) continue;
-                            double area = r.Width * r.Height;
-                            if (area > bestArea) { bestArea = area; doc = d; }
-                        }
-                        catch { }
-                    }
-                }
-                catch { doc = null; }
+                doc = FindCurrentDocument(s);
                 if (doc == null) Thread.Sleep(40);
             }
             if (doc == null) throw new InvalidOperationException("No accessible document is open in the browser");
@@ -2212,6 +2384,22 @@ namespace BrowserSearch.Host
             if (matches == null) throw new InvalidOperationException("No accessible text containing \"" + query + "\" was found on the current page");
             if (wanted > matches.Count) throw new InvalidOperationException("Only " + matches.Count + " accessible match(es) found for \"" + query + "\" (occurrence " + wanted + " requested)");
             AutomationElement target = matches[wanted - 1];
+            // After a cold wake Firefox exposes the restored text nodes before
+            // layout has given them a non-empty rectangle. Waiting for the
+            // target's first painted bounds avoids returning a good match with
+            // zero bounds and no amber outline.
+            var targetReady = Stopwatch.StartNew();
+            while (targetReady.ElapsedMilliseconds < 3000 && !BudgetExpired())
+            {
+                try
+                {
+                    System.Windows.Rect targetNow = target.Current.BoundingRectangle;
+                    System.Windows.Rect documentNow = doc.Current.BoundingRectangle;
+                    if (ValidRect(targetNow) && ValidRect(documentNow)) break;
+                }
+                catch { }
+                Thread.Sleep(60);
+            }
             var docRect = doc.Current.BoundingRectangle;
             var rootRect = root.Current.BoundingRectangle;
             if (!ValidRect(rootRect)) rootRect = docRect;
@@ -2366,157 +2554,328 @@ namespace BrowserSearch.Host
             finally { Native.SelectObject(mem, old); Native.DeleteObject(hb); Native.DeleteDC(mem); Native.ReleaseDC(hwnd, src); }
         }
 
-        private static List<Dictionary<string, object>> Links(IntPtr hwnd)
+        private sealed class OrganicResultLink
         {
-            var rows = new List<Dictionary<string, object>>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            public AutomationElement Element;
+            public string Name, Url;
+        }
+
+        private sealed class PageSnapshot
+        {
+            public string RuntimeId, DocumentName, DocumentUrl, WindowTitle, Address, ErrorCode;
+            public List<Dictionary<string, object>> Links, Results;
+            public List<AutomationElement> ResultElements;
+            public bool NavigationFailed { get { return ErrorCode != null; } }
+        }
+
+        // Firefox keeps documents from earlier navigations in its accessibility
+        // tree and marks them offscreen; Edge can expose internal pages such as
+        // the downloads pane as separate non-offscreen Documents. Only the
+        // visible http(s) page (or the browser's own network-error document) is
+        // the current document. Reading from the window root mixes all of them.
+        private static AutomationElement FindCurrentDocument(BrowserSession s)
+        {
             try
             {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                var all = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
-                foreach (AutomationElement link in all)
+                AutomationElement root = AutomationElement.FromHandle(s.hwnd);
+                var docs = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                string windowTitle = TitleOf(s.hwnd);
+                string wantedUrl = HttpUrlFromAddress(ReadAddress(s));
+                AutomationElement best = null;
+                double bestScore = double.MinValue;
+                foreach (AutomationElement candidate in docs)
                 {
-                    if (rows.Count >= 60) break;
                     try
                     {
-                        string name = link.Current.Name ?? "";
-                        object pat;
-                        if (!link.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) continue;
-                        string url = ((ValuePattern)pat).Current.Value ?? "";
-                        Uri uri;
-                        if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https")) continue;
-                        if (!seen.Add(url)) continue;
-                        if (name.Length > 180) name = name.Substring(0, 180) + "…";
-                        rows.Add(new Dictionary<string, object> { { "title", name.Trim() }, { "url", url } });
+                        AutomationElement.AutomationElementInformation c = candidate.Current;
+                        if (!c.IsEnabled || c.IsOffscreen) continue;
+                        string url = ElementValue(candidate) ?? "";
+                        if (!IsHttpUrl(url) && !IsErrorDocumentUrl(url)) continue;
+                        string name = c.Name ?? "";
+                        double score = 0;
+                        if (name.Length > 0 && !string.IsNullOrEmpty(windowTitle) && windowTitle.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0) score += 100;
+                        if (wantedUrl != null && SameNavigationTarget(url, wantedUrl)) score += 40;
+                        System.Windows.Rect rect = c.BoundingRectangle;
+                        if (ValidRect(rect)) score += Math.Min(15.0, rect.Width * rect.Height / (1445.0 * 900.0) * 15.0);
+                        if (score > bestScore) { bestScore = score; best = candidate; }
                     }
                     catch { }
                 }
+                return best;
+            }
+            catch { return null; }
+        }
+
+        private static bool IsErrorDocumentUrl(string value)
+        {
+            string url = (value ?? "").Trim();
+            return url.StartsWith("chrome-error://", StringComparison.OrdinalIgnoreCase)
+                || url.StartsWith("about:neterror", StringComparison.OrdinalIgnoreCase)
+                || url.StartsWith("about:certerror", StringComparison.OrdinalIgnoreCase)
+                || url.StartsWith("about:httpsonlyerror", StringComparison.OrdinalIgnoreCase)
+                || url.StartsWith("about:blocked", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool SameNavigationTarget(string a, string b)
+        {
+            Uri ua, ub;
+            if (!Uri.TryCreate(a, UriKind.Absolute, out ua) || !Uri.TryCreate(b, UriKind.Absolute, out ub)) return false;
+            if (!string.IsNullOrEmpty(ua.Host) && !string.IsNullOrEmpty(ub.Host) && !string.Equals(ua.Host, ub.Host, StringComparison.OrdinalIgnoreCase)) return false;
+            if (ua.Port != ub.Port) return false;
+            string pa = ua.AbsolutePath.TrimEnd('/'), pb = ub.AbsolutePath.TrimEnd('/');
+            return string.Equals(pa, pb, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ElementValue(AutomationElement el)
+        {
+            try
+            {
+                object pat;
+                if (el != null && el.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) return ((ValuePattern)pat).Current.Value ?? "";
             }
             catch { }
-            return rows;
+            return null;
         }
 
-        private static bool IsGoogleResult(string url, string name)
+        private static string ElementRuntimeId(AutomationElement el)
         {
-            Uri uri;
-            if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || uri.Scheme != "https") return false;
-            if (!uri.Host.EndsWith("google.com", StringComparison.OrdinalIgnoreCase)) return false;
-            if (uri.AbsolutePath != "/goto" && uri.AbsolutePath != "/url") return false;
-            string n = (name ?? "").Trim();
-            if (n.Length == 0) return false;
-            if (n.StartsWith("Перевести эту страницу", StringComparison.OrdinalIgnoreCase) || n.StartsWith("Translate this page", StringComparison.OrdinalIgnoreCase)) return false;
-            if (n == "Всё о Google" || n == "About Google") return false;
-            return true;
+            try { return string.Join(".", el.GetRuntimeId() ?? new int[0]); } catch { return ""; }
         }
 
-        private static bool IsResultLink(AutomationElement link, out string name, out string url)
+        private static bool HasClassToken(string classes, string token)
         {
-            name = ""; url = "";
-            try
+            if (string.IsNullOrEmpty(classes)) return false;
+            foreach (string part in classes.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                if (string.Equals(part, token, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        // Google's organic result block. The title anchor is the direct heading
+        // link of that block; AI-overview citations, "Read more", translate
+        // controls, sitelinks and related-question chips live elsewhere or use
+        // nested/auxiliary anchors. UI Automation exposes the DOM classes as
+        // ClassName, which lets us select by result structure rather than by
+        // the /goto redirect shape shared by almost every Google link.
+        private static bool IsOrganicResultContainerClass(string classes)
+        {
+            return HasClassToken(classes, "wHYlTd")
+                && (HasClassToken(classes, "tF2Cxc") || HasClassToken(classes, "Ww4FFb") || HasClassToken(classes, "asEBEc"));
+        }
+
+        private static bool IsAuxiliaryGoogleLinkName(string name)
+        {
+            string n = Squash(name ?? "");
+            return string.Equals(n, "Read more", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(n, "Read more...", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(n, "Читать далее", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(n, "Подробнее", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(n, "Translate this page", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(n, "Перевести эту страницу", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static List<OrganicResultLink> BuildOrganicResults(AutomationElement doc, AutomationElementCollection allLinks)
+        {
+            var rows = new List<OrganicResultLink>();
+            if (doc == null || allLinks == null) return rows;
+            var seenContainers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AutomationElement link in allLinks)
             {
-                name = link.Current.Name ?? "";
-                object pat;
-                if (!link.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) return false;
-                url = ((ValuePattern)pat).Current.Value ?? "";
-                return IsGoogleResult(url, name);
-            }
-            catch { return false; }
-        }
-
-        private static List<Dictionary<string, object>> Results(IntPtr hwnd)
-        {
-            var rows = new List<Dictionary<string, object>>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                var all = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
-                foreach (AutomationElement link in all)
+                try
                 {
-                    string name, url;
-                    if (!IsResultLink(link, out name, out url)) continue;
-                    if (!seen.Add(name + "\n" + url)) continue;
-                    if (name.Length > 220) name = name.Substring(0, 220) + "…";
-                    rows.Add(new Dictionary<string, object> { { "result", rows.Count + 1 }, { "title", name.Trim() }, { "url", url } });
+                    if (!HasClassToken(link.Current.ClassName ?? "", "zReHs")) continue;
+                    AutomationElement container = null;
+                    AutomationElement cursor = TreeWalker.ControlViewWalker.GetParent(link);
+                    for (int depth = 0; cursor != null && depth < 5; depth++)
+                    {
+                        string parentClass = cursor.Current.ClassName ?? "";
+                        if (IsOrganicResultContainerClass(parentClass)) { container = cursor; break; }
+                        ControlType parentType = cursor.Current.ControlType;
+                        if (parentType == ControlType.Document || parentType == ControlType.ListItem) break;
+                        cursor = TreeWalker.ControlViewWalker.GetParent(cursor);
+                    }
+                    if (container == null) continue;
+                    string name = (link.Current.Name ?? "").Trim();
+                    string url = ElementValue(link) ?? "";
+                    if (name.Length == 0 || !IsHttpUrl(url) || IsAuxiliaryGoogleLinkName(name)) continue;
+                    string containerId = ElementRuntimeId(container);
+                    if (containerId.Length == 0 || !seenContainers.Add(containerId)) continue;
+                    rows.Add(new OrganicResultLink { Element = link, Name = name, Url = url });
                     if (rows.Count >= 40) break;
                 }
+                catch { }
             }
-            catch { }
             return rows;
         }
 
-        // Read the hyperlink subtree once for both tool output fields. Before,
-        // Links() and Results() each walked every link, which doubled UIA work
-        // on dense search and article pages.
-        private static void CollectPageData(IntPtr hwnd, out List<Dictionary<string, object>> links, out List<Dictionary<string, object>> results)
+        private static int OrganicResultCount(BrowserSession s)
         {
-            links = new List<Dictionary<string, object>>();
-            results = new List<Dictionary<string, object>>();
-            var seenLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var seenResults = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                var all = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
-                foreach (AutomationElement link in all)
+                AutomationElement doc = FindCurrentDocument(s);
+                if (doc == null) return 0;
+                var all = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
+                return BuildOrganicResults(doc, all).Count;
+            }
+            catch { return 0; }
+        }
+
+        private static string[] FirefoxErrorTitles()
+        {
+            return new[]
+            {
+                "problem loading page", "server not found", "unable to connect", "secure connection failed",
+                "warning: potential security risk ahead", "the page isn’t redirecting properly", "the page isn't redirecting properly",
+                "the connection has timed out", "corrupted content error", "did not connect: potential security issue",
+                "проблема при загрузке страницы", "сервер не найден", "не удаётся подключиться", "защищённое соединение не удалось",
+                "предупреждение: возможный риск для безопасности", "страница не перенаправляется должным образом",
+                "время ожидания соединения истекло", "ошибка повреждённого содержимого"
+            };
+        }
+
+        private static bool IsFirefoxErrorTitle(string name)
+        {
+            string n = Squash(name ?? "").ToLowerInvariant();
+            foreach (string title in FirefoxErrorTitles()) if (n == title) return true;
+            return false;
+        }
+
+        private static string ReadNavigationErrorCode(BrowserSession s, AutomationElement doc, string docName, string docUrl)
+        {
+            bool firefoxErrorTitle = s.browser == "firefox" && IsFirefoxErrorTitle(docName);
+            bool chromeError = s.browser == "edge" && IsErrorDocumentUrl(docUrl);
+            if (!firefoxErrorTitle && !chromeError) return null;
+            try
+            {
+                var texts = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
+                foreach (AutomationElement text in texts)
                 {
-                    if (links.Count >= 60 && results.Count >= 40) break;
-                    try
-                    {
-                        string name = link.Current.Name ?? "";
-                        object pat;
-                        if (!link.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) continue;
-                        string url = ((ValuePattern)pat).Current.Value ?? "";
-                        Uri uri;
-                        if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https")) continue;
-                        if (links.Count < 60 && seenLinks.Add(url))
-                        {
-                            string shortName = name.Length > 180 ? name.Substring(0, 180) + "…" : name;
-                            links.Add(new Dictionary<string, object> { { "title", shortName.Trim() }, { "url", url } });
-                        }
-                        if (results.Count < 40 && IsGoogleResult(url, name) && seenResults.Add(name + "\n" + url))
-                        {
-                            string shortName = name.Length > 220 ? name.Substring(0, 220) + "…" : name;
-                            results.Add(new Dictionary<string, object> { { "result", results.Count + 1 }, { "title", shortName.Trim() }, { "url", url } });
-                        }
-                    }
-                    catch { }
+                    string value = text.Current.Name ?? "";
+                    System.Text.RegularExpressions.Match match = System.Text.RegularExpressions.Regex.Match(value, "\\b(?:ERR|PR|NS|SEC|SSL|MOZ)_[A-Z0-9_]+\\b");
+                    if (match.Success) return match.Value;
                 }
             }
             catch { }
+            return chromeError ? "ERR_FAILED" : "BROWSER_ERROR_PAGE";
+        }
+
+        private static PageSnapshot TryReadPageSnapshot(BrowserSession s)
+        {
+            try
+            {
+                AutomationElement doc = FindCurrentDocument(s);
+                if (doc == null) return null;
+                string windowBefore = TitleOf(s.hwnd);
+                string addressBefore = ReadAddress(s);
+                string runtimeId = ElementRuntimeId(doc);
+                if (runtimeId.Length == 0) return null;
+                string docName = doc.Current.Name ?? "";
+                string docUrl = ElementValue(doc) ?? "";
+                var allLinks = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
+                var links = new List<Dictionary<string, object>>();
+                var seenLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (AutomationElement link in allLinks)
+                {
+                    if (links.Count >= 60) break;
+                    try
+                    {
+                        string name = link.Current.Name ?? "";
+                        string url = ElementValue(link) ?? "";
+                        if (!IsHttpUrl(url) || !seenLinks.Add(url)) continue;
+                        if (name.Length > 180) name = name.Substring(0, 180) + "…";
+                        links.Add(new Dictionary<string, object> { { "title", name.Trim() }, { "url", url } });
+                    }
+                    catch { }
+                }
+                var results = new List<Dictionary<string, object>>();
+                var resultElements = new List<AutomationElement>();
+                foreach (OrganicResultLink organic in BuildOrganicResults(doc, allLinks))
+                {
+                    string title = organic.Name.Length > 220 ? organic.Name.Substring(0, 220) + "…" : organic.Name;
+                    results.Add(new Dictionary<string, object> { { "result", results.Count + 1 }, { "title", title.Trim() }, { "url", organic.Url } });
+                    resultElements.Add(organic.Element);
+                }
+                // Do not cache a half-old snapshot: the same Document must still
+                // be current and the window title/address must not have changed
+                // while its links were being read.
+                AutomationElement current = FindCurrentDocument(s);
+                if (current == null || ElementRuntimeId(current) != runtimeId) return null;
+                if (string.Equals(TitleOf(s.hwnd), windowBefore, StringComparison.Ordinal) == false || string.Equals(ReadAddress(s), addressBefore, StringComparison.Ordinal) == false) return null;
+                if (!string.Equals(current.Current.Name ?? "", docName, StringComparison.Ordinal) || !string.Equals(ElementValue(current) ?? "", docUrl, StringComparison.Ordinal)) return null;
+                return new PageSnapshot
+                {
+                    RuntimeId = runtimeId, DocumentName = docName, DocumentUrl = docUrl,
+                    WindowTitle = windowBefore, Address = addressBefore,
+                    ErrorCode = ReadNavigationErrorCode(s, current, docName, docUrl),
+                    Links = links, Results = results, ResultElements = resultElements
+                };
+            }
+            catch { return null; }
+        }
+
+        private static PageSnapshot ReadStablePageSnapshot(BrowserSession s, int timeoutMs)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs && !BudgetExpired())
+            {
+                PageSnapshot snapshot = TryReadPageSnapshot(s);
+                if (snapshot != null) return snapshot;
+                Thread.Sleep(45);
+            }
+            return null;
+        }
+
+        private static Dictionary<string, object> NavigationInfo(PageSnapshot snapshot)
+        {
+            var info = new Dictionary<string, object>
+            {
+                { "ok", !snapshot.NavigationFailed },
+                { "kind", snapshot.NavigationFailed ? "network-error" : "page" },
+                { "title", snapshot.DocumentName },
+                { "finalUrl", snapshot.DocumentUrl },
+                // UIA exposes the rendered document, not the HTTP response.
+                // A status code is reported only when a browser exposes it;
+                // network-error pages are identified by their error code.
+                { "httpStatus", null }
+            };
+            if (snapshot.NavigationFailed) info["error"] = snapshot.ErrorCode;
+            return info;
         }
 
         private static void AttachLivePageData(BrowserSession s, Dictionary<string, object> res)
         {
-            List<Dictionary<string, object>> links, results;
-            CollectPageData(s.hwnd, out links, out results);
-            res["links"] = links;
-            res["results"] = results;
+            PageSnapshot snapshot = ReadStablePageSnapshot(s, 2000);
+            if (snapshot != null)
+            {
+                res["links"] = snapshot.Links;
+                res["results"] = snapshot.Results;
+            }
+            else
+            {
+                res["links"] = new List<Dictionary<string, object>>();
+                res["results"] = new List<Dictionary<string, object>>();
+            }
         }
 
-        private static bool InvokeResult(IntPtr hwnd, int index, bool asynchronous = false)
+        private static bool InvokeResult(BrowserSession s, int index, bool asynchronous = false)
         {
             try
             {
-                AutomationElement root = AutomationElement.FromHandle(hwnd);
-                var all = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
-                int n = 0;
-                foreach (AutomationElement link in all)
-                {
-                    string name, url;
-                    if (!IsResultLink(link, out name, out url)) continue;
-                    n++;
-                    if (n != index) continue;
-                    object pat;
-                    if (!link.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) return false;
-                    // A synchronous UIA Invoke can stay blocked until the target
-                    // site starts painting its first frame. Issue it on a worker
-                    // and let the navigation readiness checks below determine
-                    // when the destination is settled.
-                    if (asynchronous) InvokeNativeAsync(link, "Open search result #" + index);
-                    else ((InvokePattern)pat).Invoke();
-                    return true;
-                }
+                if (index < 1) return false;
+                AutomationElement doc = FindCurrentDocument(s);
+                if (doc == null) return false;
+                var all = doc.FindAll(TreeScope.Subtree, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
+                List<OrganicResultLink> organic = BuildOrganicResults(doc, all);
+                if (index > organic.Count) return false;
+                AutomationElement link = organic[index - 1].Element;
+                object pat;
+                if (!link.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) return false;
+                // A synchronous UIA Invoke can stay blocked until the target
+                // site starts painting its first frame. Issue it on a worker
+                // and let the navigation readiness checks below determine
+                // when the destination is settled.
+                if (asynchronous) InvokeNativeAsync(link, "Open search result #" + index);
+                else ((InvokePattern)pat).Invoke();
+                return true;
             }
             catch { }
             return false;
@@ -2595,7 +2954,7 @@ namespace BrowserSearch.Host
             ResourceStats before = MeasureResources();
             string browser = s.browser;
             ReleaseBrowserProcess(force);
-            everHibernated = true;
+            hibernatedSinceLastLiveRequest = true;
             lastHibernate = new Dictionary<string, object>
             {
                 { "reason", reason }, { "atUtc", DateTime.UtcNow.ToString("o", Inv) }, { "browser", browser },

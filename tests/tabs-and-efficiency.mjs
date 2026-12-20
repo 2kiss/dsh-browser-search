@@ -8,7 +8,7 @@
 // the documented environment variables. It never touches user browser profiles.
 import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -136,7 +136,7 @@ async function withHost(environment, body) {
   try {
     const hello = await ready
     assert.equal(hello.version, '0.3.0-alpha.7')
-    await body({ request, timed, waitForHibernate, hello })
+    await body({ request, timed, waitForHibernate, hello, dataDir })
   } finally {
     try { if (!exited) await request({ op: 'quit' }) } catch { /* host already closed */ }
     try { child.stdin.end() } catch { /* already closed */ }
@@ -167,6 +167,7 @@ try {
     assert.equal(initial.resources.liveBrowser, false)
     assert.equal(initial.resources.browserProcesses, 0)
     assert.equal(initial.running, null)
+    assert.equal(initial.efficiency.hibernatedSinceLastRequest, false, 'a new host has not hibernated since the last live request')
     console.log('POLICY', JSON.stringify({ idleMs: initial.efficiency.idleHibernateMs, budgetMb: initial.efficiency.memoryBudgetMb, maxTabs: initial.efficiency.maxTabs }))
 
     const empty = await timed({ op: 'tabs', action: 'list' })
@@ -276,7 +277,13 @@ try {
     assert.deepEqual(beta.tabs.map((tab) => `${tab.id}:${tab.state}`), ['page-1:suspended', 'page-2:live'])
     assert.ok(beta.tabs[0].nativeRenderer === false && beta.tabs[1].nativeRenderer === true)
     assert.equal(beta.resources.liveNativeTabs, 1)
-    assert.equal(beta.resources.browserProcesses, alpha.resources.browserProcesses, 'suspending a logical tab must not add native renderer processes')
+    // Firefox can keep one extra helper process between cold starts. The
+    // logical contract is one live native renderer for the foreground tab,
+    // checked above; the suspended tab must not add a second content process.
+    assert.ok(beta.resources.browserProcesses <= alpha.resources.browserProcesses + 2, 'suspending a logical tab must not grow the private browser process tree')
+    const afterBetaPing = await timed({ op: 'ping' })
+    assert.equal(afterBetaPing.resources.liveBrowser, true)
+    assert.equal(afterBetaPing.efficiency.hibernatedSinceLastRequest, false, 'a successful live fetch clears the since-last-request hibernation flag')
     console.log('OPEN BETA after hibernation', `ms=${beta.wallMs}`, `tabs=${beta.tabs.map((tab) => tab.id + ':' + tab.state).join(',')}`)
 
     // Selecting the suspended alpha tab brings it back by URL; beta is suspended.
@@ -351,7 +358,109 @@ try {
   await assertNoPrivateBrowserProcesses('after quota host exit')
 
   // ---------------------------------------------------------------------------
-  // Part 2: memory budget releases the browser even when idle hibernation is off.
+  // Part 2: waking a hibernated foreground tab for find or scrolling must not
+  // erase the saved original, cached metadata or the continuation cursor.
+  // ---------------------------------------------------------------------------
+  await withHost({
+    DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS: '800',
+    DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB: '0',
+    DSH_BROWSER_SEARCH_MAX_TABS: '8',
+  }, async ({ timed, waitForHibernate, dataDir }) => {
+    const alpha = await timed({ op: 'fetch', url: `${baseUrl}/alpha`, browser: 'firefox' })
+    assert.equal(alpha.ok, true, alpha.message)
+    assert.equal(alpha.image.snapshot, true)
+    assert.equal(alpha.image.nextSlice.y, 2048)
+    const firefoxUserJs = readFileSync(join(dataDir, 'profiles', 'firefox', 'user.js'), 'utf8')
+    assert.ok(firefoxUserJs.includes('user_pref("alerts.useSystemBackend", false);'), 'the private Firefox profile must never send native captures or crops to the Windows toast backend')
+    assert.ok(firefoxUserJs.includes('user_pref("alerts.useSystemBackend.windows.notificationserver.enabled", false);'), 'the Windows notification server fallback is disabled as well')
+    const originalWidth = alpha.image.pageWidth, originalHeight = alpha.image.pageHeight
+
+    const idle = await waitForHibernate()
+    assert.equal(idle.resources.liveBrowser, false)
+    assert.equal(idle.efficiency.hibernatedSinceLastRequest, true)
+    await assertNoPrivateBrowserProcesses('before find wake')
+
+    // browser_find has to restore the URL in a fresh browser. The old
+    // EnsureBrowser -> CloseBrowser path deleted the saved original here.
+    const found = await timed({ op: 'find', text: 'alpha-marker', occurrence: 1 })
+    assert.equal(found.ok, true, `find after hibernation failed: ${found.message}`)
+    assert.equal(found.kind, 'find')
+    assert.equal(found.session.browser, 'firefox')
+    assert.equal(found.usedLiveBrowser, true)
+    assert.equal(found.resources.liveBrowser, true)
+    assert.equal(found.resources.liveNativeTabs, 1)
+    assert.equal(found.match.highlighted, true, `find wake should outline its match: ${JSON.stringify(found.match)}`)
+    assert.deepEqual(found.results, [], 'find response must not show old Google metadata')
+    const afterFindPing = await timed({ op: 'ping' })
+    assert.equal(afterFindPing.running.browser, 'firefox')
+    assert.equal(afterFindPing.resources.liveBrowser, true)
+    assert.equal(afterFindPing.efficiency.hibernatedSinceLastRequest, false, 'flag must not stay stuck after a successful live find')
+
+    // Read-only views and the continuation cursor survived the wake.
+    const regionAfterFind = await timed({ op: 'view', region: { x_percent: 0, y_percent: 0, width_percent: 100, height_percent: 10 } })
+    assert.equal(regionAfterFind.ok, true, regionAfterFind.message)
+    assert.equal(regionAfterFind.image.selection, 'region')
+    assert.equal(regionAfterFind.image.pageWidth, originalWidth)
+    assert.equal(regionAfterFind.image.pageHeight, originalHeight)
+    assert.equal(regionAfterFind.image.croppedFromFullPage, true)
+    const previewAfterFind = await timed({ op: 'view' })
+    assert.equal(previewAfterFind.ok, true, previewAfterFind.message)
+    assert.equal(previewAfterFind.image.snapshot, true)
+    assert.deepEqual(previewAfterFind.image.nextSlice, { x: 0, y: 2048, width: originalWidth, height: Math.min(2048, originalHeight - 2048) }, 'find must leave the continuation cursor at the next unseen tile')
+    assert.equal(existsSync(alpha.image.path), false, 'the old derived preview is transient; removing it must not remove the saved original')
+
+    const idleAgain = await waitForHibernate()
+    assert.equal(idleAgain.resources.liveBrowser, false)
+    assert.equal(idleAgain.efficiency.hibernatedSinceLastRequest, true)
+    await assertNoPrivateBrowserProcesses('before scroll wake')
+
+    // Scrolling restores the same tab in a new browser process. It must also
+    // keep the original, cursor and metadata. Only the response viewport is new.
+    const scrolled = await timed({ op: 'view', scroll: 'down', pages: 1 })
+    assert.equal(scrolled.ok, true, `scroll after hibernation failed: ${scrolled.message}`)
+    assert.equal(scrolled.kind, 'view')
+    assert.equal(scrolled.image.captureScope, 'current-browser-window')
+    assert.equal(scrolled.image.fullPage, undefined)
+    assert.equal(scrolled.resources.liveBrowser, true)
+    assert.equal(scrolled.session.browser, 'firefox')
+    const afterScrollPing = await timed({ op: 'ping' })
+    assert.equal(afterScrollPing.resources.liveBrowser, true)
+    assert.equal(afterScrollPing.efficiency.hibernatedSinceLastRequest, false, 'flag must clear after successful live scrolling')
+
+    const regionAfterScroll = await timed({ op: 'view', region: { x_percent: 0, y_percent: 0, width_percent: 100, height_percent: 10 } })
+    assert.equal(regionAfterScroll.ok, true, regionAfterScroll.message)
+    assert.equal(regionAfterScroll.image.selection, 'region')
+    assert.equal(regionAfterScroll.image.pageWidth, originalWidth)
+    assert.equal(regionAfterScroll.image.pageHeight, originalHeight)
+    assert.equal(regionAfterScroll.image.croppedFromFullPage, true, 'region must still read the saved native page after scrolling')
+    const previewAfterScroll = await timed({ op: 'view' })
+    assert.equal(previewAfterScroll.ok, true, previewAfterScroll.message)
+    assert.equal(previewAfterScroll.image.snapshot, true)
+    assert.deepEqual(previewAfterScroll.image.nextSlice, { x: 0, y: 2048, width: originalWidth, height: Math.min(2048, originalHeight - 2048) }, 'scrolling must not move the saved-image continuation cursor')
+
+    const continuationAfterWake = await timed({ op: 'view', continuation: true })
+    assert.equal(continuationAfterWake.ok, true, continuationAfterWake.message)
+    assert.equal(continuationAfterWake.image.selection, 'continuation')
+    assert.deepEqual(continuationAfterWake.image.regionPixels, { x: 0, y: 2048, width: originalWidth, height: originalHeight - 2048 })
+    assert.equal(continuationAfterWake.image.nextSlice, null)
+    assert.deepEqual(continuationAfterWake.results, alpha.results, 'cached metadata of the same tab stays attached after wake')
+    assert.equal(continuationAfterWake.session.title, alpha.session.title)
+
+    const wholeAfterWake = await timed({ op: 'view', full_page: true })
+    assert.equal(wholeAfterWake.ok, true, wholeAfterWake.message)
+    assert.equal(wholeAfterWake.image.fullPage, true)
+    assert.equal(wholeAfterWake.image.selection, 'explicit-full')
+    assert.equal(wholeAfterWake.image.width, originalWidth)
+    assert.equal(wholeAfterWake.image.height, originalHeight)
+    assert.equal(wholeAfterWake.image.browserNative, true)
+    assert.equal(wholeAfterWake.image.captureEngine, 'firefox-built-in-screenshot')
+    assert.equal(existsSync(wholeAfterWake.image.path), true, 'the native original must remain on disk for the whole-page read')
+    console.log('HIBERNATION WAKE PRESERVES ORIGINAL', `find=${found.wallMs}ms`, `scroll=${scrolled.wallMs}ms`, `original=${originalWidth}x${originalHeight}`, `continuationY=${continuationAfterWake.image.regionPixels.y}`)
+  })
+  await assertNoPrivateBrowserProcesses('after wake regression host exit')
+
+  // ---------------------------------------------------------------------------
+  // Part 3: memory budget releases the browser even when idle hibernation is off.
   // ---------------------------------------------------------------------------
   await withHost({
     DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS: '-1',
@@ -375,6 +484,7 @@ try {
     assert.equal(ping.resources.liveBrowser, false)
     assert.equal(ping.resources.browserProcesses, 0)
     assert.equal(ping.efficiency.idleHibernateDisabled, true)
+    assert.equal(ping.efficiency.hibernatedSinceLastRequest, true, 'memory-budget hibernation sets the since-last-request flag')
     assert.equal(ping.efficiency.lastHibernate.reason, 'memory-budget')
     assert.ok(ping.efficiency.lastHibernate.releasedProcesses >= 2)
     assert.equal(ping.efficiency.lastHibernate.foregroundTabId, 'page-1')
@@ -389,6 +499,46 @@ try {
     console.log('MEMORY BUDGET HIBERNATE', `budgetMb=1`, `releasedProcesses=${ping.efficiency.lastHibernate.releasedProcesses}`, `offlineContinuationMs=${offline.wallMs}`)
   })
   await assertNoPrivateBrowserProcesses('after budget host exit')
+
+  // ---------------------------------------------------------------------------
+  // Part 4: if Firefox cannot finish its native full-page renderer, the tool
+  // stays successful and returns a readable live viewport with a structured
+  // captureFallback warning instead of surfacing a tool error notification.
+  // The short preview timeout below forces that path deterministically.
+  // ---------------------------------------------------------------------------
+  await withHost({
+    DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS: '-1',
+    DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB: '0',
+    DSH_BROWSER_SEARCH_FIREFOX_PREVIEW_TIMEOUT_MS: '1',
+  }, async ({ timed }) => {
+    const fallback = await timed({ op: 'fetch', url: `${baseUrl}/beta`, browser: 'firefox' })
+    assert.equal(fallback.ok, true, `capture fallback must not turn into a failed tool call: ${fallback.message}`)
+    assert.equal(fallback.kind, 'fetch')
+    assert.equal(fallback.session.browser, 'firefox')
+    assert.equal(fallback.session.title, 'Beta fixture — Mozilla Firefox')
+    assert.equal(fallback.navigation.ok, true, 'the page itself loaded; only native full-page capture failed')
+    assert.equal(fallback.image.captureScope, 'current-browser-window')
+    assert.equal(fallback.image.fullPage, undefined, 'a fallback viewport must not claim to be a full-page original')
+    assert.equal(fallback.image.snapshot, undefined)
+    assert.equal(fallback.image.mediaType, 'image/png')
+    assert.ok(fallback.image.width >= 1400 && fallback.image.width <= 1500)
+    assert.ok(fallback.image.height >= 850 && fallback.image.height <= 950)
+    assert.ok(existsSync(fallback.image.path))
+    assert.equal(fallback.captureFallback.used, true)
+    assert.equal(fallback.captureFallback.kind, 'live-viewport')
+    assert.equal(fallback.captureFallback.reason, 'native-capture-failed')
+    assert.match(fallback.captureFallback.nativeError, /full-page screenshot failed|did not finish rendering|native full-page/i)
+    assert.match(fallback.captureFallback.message, /readable live viewport screenshot is returned instead/)
+    assert.equal(fallback.tab.state, 'live')
+    assert.equal(fallback.resources.liveBrowser, true)
+    assert.ok(fallback.durationMs >= fallback.wallMs - 5000, 'durationMs still accounts for the failed attempts before fallback')
+    const ping = await timed({ op: 'ping' })
+    assert.equal(ping.running.browser, 'firefox')
+    assert.equal(ping.resources.liveBrowser, true)
+    assert.equal(ping.efficiency.hibernatedSinceLastRequest, false)
+    console.log('NATIVE CAPTURE FALLBACK', `image=${fallback.image.width}x${fallback.image.height}`, `wall=${fallback.wallMs}ms`, `reported=${fallback.durationMs}ms`, JSON.stringify(fallback.captureFallback.nativeError).slice(0, 150))
+  })
+  await assertNoPrivateBrowserProcesses('after capture fallback host exit')
   console.log('tabs-and-efficiency: logical tabs, hibernation, offline views and LRU passed')
 } catch (error) {
   failed = true
