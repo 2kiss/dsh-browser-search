@@ -58,6 +58,8 @@ Search and reading
 - For the rest of a snapshot, call browser_view({continuation: true}). It returns the next unseen tile of at most 2048x2048px from the same saved image, row by row, without repeating earlier tiles or capturing again. The pixel box for the next tile is in the "Next unseen part" line. When the result says the final tile was returned, you have seen the whole saved page. For a specific area instead, use browser_view({region:{x_percent,y_percent,width_percent,height_percent}, zoom}); percentages refer to the whole saved page and zoom 1 to 4 only enlarges existing pixels. For small text, prefer a tight region at zoom 1.
 - The whole page is opt-in. If you already know you need the complete page in one image, pass full_page:true to browser_search or browser_fetch. After a bounded snapshot, browser_view({full_page: true}) returns the whole saved original, including parts already seen. This is not recommended for unfamiliar sites whose size is unknown: tall images can be very large and may be scaled down for display. Use it when you know the page size, for example after viewing several pages from the same site. Pass full_page:false only when a live viewport capture with the browser frame is enough.
 - Read the attached screenshot before choosing the next action. The numbered results from browser_search come from the browser accessibility tree and include results below the visible area. Open one with browser_fetch({result:N}); numbers refer to the latest search. If none fits, change the query or open a known URL.
+- Logical tabs use one live native tab. browser_search refreshes the search tab. browser_fetch opens a page in a new foreground tab and leaves the search results and earlier pages suspended without a renderer. Use browser_tabs({action:"list"}) to see ids, titles and URLs; browser_tabs({action:"select",tab:"<id>"}) brings a tab back (a suspended page reopens by URL and loads again) and browser_tabs({action:"close",tab:"<id>"}) removes it. At most 8 logical tabs are kept; the least recently used suspended one is dropped first. Prefer select only when an earlier tab is actually needed.
+- Efficiency: after about 30 seconds without live browser work the private browser hibernates: its whole process tree closes and releases RAM, while the saved original screenshot, cached results and logical tabs remain. Reads of the saved image (continuation, region, full_page:true) do not wake the browser. Only browser_find, scrolling, selecting a hibernated tab or a new search/fetch launches it again. A first request or one after hibernation can take longer to start; do not panic or duplicate it.
 - To jump to a passage on the live page, use browser_find({text, occurrence}). It scrolls there and returns a viewport screenshot with the match outlined in amber. Read the surrounding text. If the exact phrase is missing, try a shorter root word or synonym. browser_find leaves the saved screenshot and its continuation position intact.
 - browser_view with scroll (top, bottom, up or down) and optional pages moves the live viewport and returns a screenshot with the browser window frame. Without scroll, it reads the saved full-page image if there is one: whole if it fits within 2048px, otherwise the first bounded tile unless continuation, full_page:true, region or zoom is given. With no saved image it returns a fresh viewport. Only viewport screenshots include the browser frame and controls. The saved original lasts until the next search, navigation, browser reset or close.
 - Do not scroll through unrelated screens. On a large page, start with the automatic snapshot, then use continuation as needed, a known region, or browser_find. Do not request the whole page just in case.
@@ -340,6 +342,14 @@ function resultSummary(value) {
     `${kind}: ${value.session.title || '(untitled)'}`,
     `Browser: ${value.session.browser} at ${Math.round((value.pageScaleFactor || 1.30) * 100)}% default scale. ${status}`,
   ]
+  if (value.tab) {
+    const state = value.tab.state === 'live'
+      ? 'live'
+      : value.tab.state === 'hibernated' ? 'foreground, browser hibernated' : 'suspended, no renderer'
+    const logical = Array.isArray(value.tabs) ? value.tabs.length : 1
+    const liveNative = value.resources?.liveNativeTabs ?? (value.tab.state === 'live' ? 1 : 0)
+    lines.push(`Active tab: ${value.tab.id} (${value.tab.role}, ${state}). Logical tabs: ${logical}; live native tabs: ${liveNative}. Use browser_tabs({action:"list"}) to inspect or switch tabs.`)
+  }
   if (value.kind === 'find' && value.match) {
     const m = value.match
     lines.push(`Find "${m.text}", occurrence ${m.occurrence} of ${m.totalAccessibleMatches} accessible matches: ${m.highlighted ? 'scrolled into view and outlined in amber on the screenshot' : 'no visible outline was drawn'}.`)
@@ -392,6 +402,45 @@ function imageRender(renderText = true) {
   }
 }
 
+function tabsSummary(value) {
+  if (value.attachment) return resultSummary(value)
+  const tabs = Array.isArray(value.tabs) ? value.tabs : []
+  const resources = value.resources || {}
+  const live = resources.liveNativeTabs ?? value.liveNativeTabs ?? 0
+  const maxTabs = resources.maxTabs ?? '?'
+  const lines = [
+    `Browser tabs: ${tabs.length} of ${maxTabs} logical; ${live} live native ${live === 1 ? 'tab' : 'tabs'}; private browser ${resources.liveBrowser ? 'running' : 'hibernated'}.`,
+    'Only the foreground tab has a browser renderer. Suspended tabs retain their title, URL and result count without using browser memory; selecting one reopens it by URL, so a suspended or hibernated page loads again.',
+  ]
+  if (value.action === 'close' && value.closedTab) lines.push(`Closed tab: ${value.closedTab}.`)
+  if (!tabs.length) {
+    lines.push('No logical tabs yet. Run browser_search or browser_fetch to create the first one.')
+  } else {
+    for (const tab of tabs) {
+      const state = tab.state === 'live'
+        ? 'live native renderer'
+        : tab.state === 'hibernated' ? 'foreground; browser hibernated, restored on select' : 'suspended; no renderer or browser memory'
+      const marker = tab.foreground ? '>' : ' '
+      const results = tab.role === 'search' ? `, ${tab.resultCount || 0} results` : ''
+      lines.push(`${marker} [${tab.id}] ${clip(tab.title || '(untitled)', 160)} — ${state} — ${tab.role}${results}`)
+      if (tab.url) lines.push(`    ${clip(tab.url, 260)}`)
+    }
+    lines.push('Use browser_tabs({action:"select",tab:"<id>"}) to bring a tab forward, or browser_tabs({action:"close",tab:"<id>"}) to remove it. Closing the foreground tab also closes the private browser.')
+  }
+  if (resources.liveBrowser) {
+    const mb = (bytes) => `${Math.max(0, Math.round(Number(bytes || 0) / 1048576))} MB`
+    lines.push(`Private browser memory now: ${mb(resources.browserWorkingSetBytes)} working set in ${resources.browserProcesses || 0} processes; Browser Search host: ${mb(resources.hostWorkingSetBytes)}.`)
+  } else {
+    lines.push('Private browser memory now: 0 MB; no browser processes are running for this host. Cached screenshots and tabs stay available.')
+  }
+  if (resources.lastHibernate?.reason) lines.push(`Last release: ${resources.lastHibernate.reason}.`)
+  return lines.join('\n')
+}
+
+function tabsRender(_args, value) {
+  return [{ type: 'text', text: tabsSummary(value) }]
+}
+
 function doctorRender(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
@@ -430,6 +479,24 @@ export function apply(ctx) {
   }
 
   async function present(raw) {
+    if (raw?.kind === 'tabs' && !raw?.image?.path) {
+      const result = {
+        ok: true,
+        kind: 'tabs',
+        action: raw.action,
+        tabs: raw.tabs || [],
+        foregroundTabId: raw.foregroundTabId ?? null,
+        liveNativeTabs: raw.liveNativeTabs ?? 0,
+        suspendedLogicalTabs: raw.suspendedLogicalTabs ?? 0,
+        clipboardUsed: false,
+      }
+      // DSH requires lossless JSON. Omit optional keys instead of returning
+      // properties whose value is undefined.
+      if (raw.closedTab !== undefined) result.closedTab = raw.closedTab
+      if (raw.resources !== undefined) result.resources = raw.resources
+      if (typeof raw.durationMs === 'number') result.durationMs = raw.durationMs
+      return result
+    }
     const { path, ...image } = raw?.image || {}
     if (!path) throw new Error('Browser Search returned no screenshot')
     let data
@@ -445,12 +512,17 @@ export function apply(ctx) {
       image: { ...image, mediaType, bytes: data.byteLength },
       results: raw.results || [],
       links: raw.links || [],
+      tabs: raw.tabs || [],
+      foregroundTabId: raw.foregroundTabId ?? null,
       clipboardUsed: false,
       pageScaleFactor: raw.pageScaleFactor || 1.30,
       attachment,
+      resources: raw.resources,
     }
     if (raw.inputMethod) result.inputMethod = raw.inputMethod
     if (raw.match) result.match = raw.match
+    if (raw.tab) result.tab = raw.tab
+    if (raw.tabAction) result.tabAction = raw.tabAction
     if (typeof raw.durationMs === 'number') result.durationMs = raw.durationMs
     return result
   }
@@ -584,9 +656,31 @@ export function apply(ctx) {
     },
   }
 
+  const tabsTool = {
+    name: 'browser_tabs',
+    description: 'Manage Browser Search logical tabs without keeping extra browser processes alive. Only the foreground tab has a native renderer. list shows each tab id, role, title, URL, result count, state and current memory (it never launches a browser). select brings a tab forward: a live tab is refreshed in place, while a suspended or hibernated tab reopens by its saved URL and therefore loads again. close removes a tab; closing the foreground tab also hibernates the private browser. Search refreshes the search tab; fetch creates a page tab. At most 8 logical tabs are retained (LRU suspended tabs are dropped first).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'select', 'close'], description: 'list (default) shows tabs and memory; select brings the tab named by tab forward and returns its screenshot; close removes the tab named by tab.' },
+        tab: { type: 'string', minLength: 1, maxLength: 64, description: 'Logical tab id from browser_tabs({action:"list"}), for example "search" or "page-1". Required for select and close.' },
+      },
+      additionalProperties: false,
+    },
+    output: { schema: {}, render: tabsRender },
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      await ensureConsent(exec)
+      const request = { op: 'tabs', action: args.action || 'list' }
+      if (typeof args.tab === 'string') request.tab = args.tab
+      const value = await getHost().request(request, exec?.signal)
+      return await present(value)
+    },
+  }
+
   const doctorTool = {
     name: 'browser_search_doctor',
-    description: 'Report the Browser Search host version, installed browsers, capture policy and consent state. Does not launch a browser, request consent, send input or use the clipboard.',
+    description: 'Report the Browser Search host version, installed browsers, capture policy, tab list, efficiency policy, current memory accounting and consent state. Does not launch a browser, request consent, send input or use the clipboard.',
     parameters: { type: 'object', properties: {}, additionalProperties: false },
     output: { schema: {}, render: doctorRender },
     isConcurrencySafe: () => true,
@@ -601,7 +695,7 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => {
-    const disposers = [searchTool, fetchTool, viewTool, findTool, doctorTool].map((tool) => ctx.tools.register(tool))
+    const disposers = [searchTool, fetchTool, viewTool, findTool, tabsTool, doctorTool].map((tool) => ctx.tools.register(tool))
     disposers.push(ctx.systemPrompt.section({ name: 'browser-search:real-browser-policy', order: 1950, text: BROWSER_SEARCH_GUIDE, interpolate: false }))
     return () => {
       for (const dispose of disposers.reverse()) { try { dispose() } catch { /* best effort */ } }

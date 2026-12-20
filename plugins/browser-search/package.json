@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-browser-search",
-  "version": "0.3.0-alpha.6",
+  "version": "0.3.0-alpha.7",
   "private": true,
   "description": "Google search and page screenshots for DeepSeek Harness on Windows, in installed Firefox or Microsoft Edge.",
   "license": "MIT",

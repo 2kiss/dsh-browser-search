@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Browser Search is prerelease software. Security fixes are made on `main`, currently version `0.3.0-alpha.6`. Older prereleases, including the published `v0.3.0-alpha.4` and `v0.3.0-alpha.3`, do not receive separate fixes. Users should build from the latest `main` or wait for a newer prerelease.
+Browser Search is prerelease software. Security fixes are made on `main`, currently version `0.3.0-alpha.7`. Older prereleases, including the published `v0.3.0-alpha.4` and `v0.3.0-alpha.3`, do not receive separate fixes. Users should build from the latest `main` or wait for a newer prerelease.
 
 ## Reporting a vulnerability
 

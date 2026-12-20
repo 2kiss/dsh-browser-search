@@ -4,7 +4,7 @@ Google search and page screenshots for DeepSeek Harness on Windows, in installed
 
 Browser Search is a plugin for DeepSeek Harness that lets an agent search Google, open pages and inspect screenshots rendered by an installed browser. Firefox and Microsoft Edge are supported. The browser runs on a separate hidden Windows desktop with a temporary profile, so it does not take focus or the clipboard from the user.
 
-The repository and the distribution archive are named `dsh-browser-search`; the package identifier is `@local/dsh-browser-search` and Browser Search is the display name. Current source version: `0.3.0-alpha.6`. Requires DSH `0.3.0-rc.4` or newer.
+The repository and the distribution archive are named `dsh-browser-search`; the package identifier is `@local/dsh-browser-search` and Browser Search is the display name. Current source version: `0.3.0-alpha.7`. Requires DSH `0.3.0-rc.4` or newer.
 
 ## Table of Contents
 
@@ -30,7 +30,7 @@ To report a vulnerability, follow [SECURITY.md](SECURITY.md). Do not open a publ
 
 Requirements: Windows, DSH `0.3.0-rc.4` or newer, Node.js and npm for packaging, and Firefox and/or Microsoft Edge installed. The package includes the prebuilt `native/BrowserSearchHost.exe`, so users do not need a C# compiler.
 
-Published archives are on the [Releases](https://github.com/2kiss/dsh-browser-search/releases) page. The latest published prerelease is `v0.3.0-alpha.4`, which predates the bounded snapshots described below. Current `main` is `0.3.0-alpha.6`. To package the current source:
+Published archives are on the [Releases](https://github.com/2kiss/dsh-browser-search/releases) page. The latest published prerelease is `v0.3.0-alpha.4`, which predates the bounded snapshots described below. Current `main` is `0.3.0-alpha.7`. To package the current source:
 
 ```powershell
 Set-Location plugins/browser-search
@@ -107,7 +107,18 @@ browser_find({ text: "HTML", occurrence: 1 })
 | `browser_fetch` | Opens an absolute http(s) URL or a numbered result from the latest search. |
 | `browser_view` | Continues a snapshot, returns the whole saved original, crops a region with optional zoom, or scrolls the live viewport. |
 | `browser_find` | Finds text on the live page and returns a viewport screenshot with the match outlined in amber. |
-| `browser_search_doctor` | Reports the host version, installed browsers, capture policy and consent state. It does not launch a browser, ask for consent or send input. |
+| `browser_tabs` | Lists, selects or closes logical tabs. Only the foreground tab has a native renderer; suspended tabs hold metadata and reopen by URL. |
+| `browser_search_doctor` | Reports host version, installed browsers, capture policy, efficiency policy, memory, tabs and consent state. It does not launch a browser, ask for consent or send input. |
+
+### Tabs, speed and memory
+
+Warm searches take about 1.8–2.6 s in Firefox and 1.7–2.2 s in Edge; a short fetch takes 1.2–1.7 s. The first cold Firefox request or the first one after hibernation takes about 3.3–3.9 s. Capture quality and the 2048 px policy are unchanged: fixed host sleeps were replaced with readiness checks, and opening a result no longer blocks on a synchronous UIA Invoke. Details and measurements are in the [technical notes](plugins/browser-search/docs/DETAIL.md#request-latency-where-the-time-goes).
+
+Browser Search keeps **one live native tab**. `browser_search` updates the `search` tab; `browser_fetch` opens a foreground `page-N` and leaves earlier tabs suspended without renderers. At most 8 logical tabs are kept by default (LRU suspended tabs are evicted). Read-only views of the saved original (continuation, region, `full_page:true`) work without a live browser. See [Tabs](plugins/browser-search/README.md#tabs).
+
+After **30 seconds without live browser work** the private browser's whole process tree is released (about 0.9–1.1 GB on the local test page, more on Google), while the saved screenshot, results and logical tabs remain. Diagnostics and offline image reads do not keep it alive. A memory budget (2048 MB private bytes by default) releases the browser right after a response that exceeds it. Tune with `DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS`, `DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB` and `DSH_BROWSER_SEARCH_MAX_TABS`; see [Memory and hibernation](plugins/browser-search/README.md#memory-and-hibernation).
+
+Slow responses and native full-page rendering are allowed to use a 90-second request budget instead of failing after a few seconds. If Firefox's native preview still does not appear, the capture is retried once in a fresh private browser. `browser_fetch({result:N})` remembers the latest search's numbered result URLs, so a browser reset or hibernation does not turn a retry into "Search result #N is not available".
 
 ## How screenshots are made
 
@@ -135,10 +146,12 @@ The native host is a single C# file compiled with the .NET Framework 4.x compile
 powershell -NoProfile -ExecutionPolicy Bypass -File plugins/browser-search/native/build.ps1
 
 node tests/client-model.mjs
+node tests/tabs-and-efficiency.mjs
 node tests/consent-and-tools.mjs
+node tests/result-recovery.mjs
 ```
 
-`tests/client-model.mjs` contains fast checks of the client view and needs neither browsers nor a GUI. `tests/consent-and-tools.mjs` is an integration test that launches real Firefox and Edge, so it needs Windows, both browsers and network access. It uses a temporary `DSH_HOME`, a mock consent card and a mock attachment store, and never touches the real consent file. It covers granting, denying and revoking consent, the automatic size limit, continuation tiles, region and zoom reads, text search on a live page and explicit full-page captures. Since the test visits live Google and Wikipedia pages, layout or network changes can break its assertions.
+`tests/client-model.mjs` contains fast checks of the client view and needs neither browsers nor a GUI. `tests/tabs-and-efficiency.mjs` is a deterministic offline test with local pages, real Firefox and an OS process-table check; it covers logical tabs, LRU eviction, idle and memory-budget hibernation, offline screenshot reads and process cleanup. `tests/consent-and-tools.mjs` is an integration test that launches real Firefox and Edge, so it needs Windows, both browsers and network access. It uses a temporary `DSH_HOME`, a mock consent card and a mock attachment store, and never touches the real consent file. It covers granting, denying and revoking consent, the automatic size limit, continuation tiles, region and zoom reads, opening a numbered search result, a delayed page response, text search on a live page, explicit full-page captures and tab listing. Since the test visits live Google and Wikipedia pages, layout or network changes can break its assertions. `tests/result-recovery.mjs` drives the native host directly and checks slow-page capture plus reopening numbered results after the host closes its browser; it needs Windows, installed Firefox and network access for the live search.
 
 Architecture and implementation notes are in [plugins/browser-search/docs/DETAIL.md](plugins/browser-search/docs/DETAIL.md) (Russian translation: [DETAIL.ru.md](plugins/browser-search/docs/DETAIL.ru.md)). The package page copy is in [plugins/browser-search/README.md](plugins/browser-search/README.md), also available in [Russian](plugins/browser-search/README.ru.md).
 

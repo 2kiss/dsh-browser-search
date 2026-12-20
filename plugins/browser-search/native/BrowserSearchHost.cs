@@ -8,6 +8,7 @@
 // and moves the saved file. No CDP, extensions, injected scripts or viewport
 // stitching are involved.
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -58,6 +59,44 @@ namespace BrowserSearch.Host
         [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
         [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+        {
+            public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+            public uint LimitFlags;
+            public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+            public uint ActiveProcessLimit;
+            public UIntPtr Affinity;
+            public uint PriorityClass, SchedulingClass;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct IO_COUNTERS { public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount, ReadTransferCount, WriteTransferCount, OtherTransferCount; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        {
+            public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            public IO_COUNTERS IoInfo;
+            public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemoryUsed, PeakJobMemoryUsed;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PROCESSENTRY32
+        {
+            public uint dwSize, cntUsage, th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID, cntThreads, th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile;
+        }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION info, uint length);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+        [DllImport("kernel32.dll")] public static extern uint ResumeThread(IntPtr thread);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32First(IntPtr snapshot, ref PROCESSENTRY32 entry);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32Next(IntPtr snapshot, ref PROCESSENTRY32 entry);
     }
 
     internal sealed class BrowserSession
@@ -65,16 +104,26 @@ namespace BrowserSearch.Host
         public string browser, executable, profile;
         public int pid, rootPid, width, height;
         public IntPtr hwnd;
+        public IntPtr job;
     }
 
     internal static class Program
     {
-        private const string Version = "0.3.0-alpha.6";
+        private const string Version = "0.3.0-alpha.7";
         private const int SnapshotLimitPx = 2048;
-        // Keep one native request under 5 s, with a little room left for
-        // serialization and delivering the attachment.
-        private const int RequestBudgetMs = 4950;
+        // A request may include opening a cold browser, loading a slow page and
+        // waiting for the browser's own full-page renderer. Keep a generous
+        // upper bound so normal network and rendering delays do not turn into
+        // capture failures; the per-step timeouts still bound each UI wait.
+        private const int RequestBudgetMs = 90000;
+        // If Firefox's Screenshot preview has not appeared by then, the page
+        // was probably still changing when the panel opened. Treat that as a
+        // failed attempt so the fetch can retry once in a fresh browser.
+        private const int FirefoxPreviewTimeoutMs = 15000;
         private const double DefaultPageScale = 1.30;
+        private const int DefaultIdleHibernateMs = 30000;
+        private const int DefaultMemoryBudgetMb = 2048;
+        private const int DefaultMaxTabs = 8;
         private const uint WM_KEYDOWN = 0x0100, WM_KEYUP = 0x0101, WM_CLOSE = 0x0010;
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
         private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
@@ -83,12 +132,44 @@ namespace BrowserSearch.Host
         private static BrowserSession active;
         private static string storedFullPagePath, storedFullPageEngine, storedFullPageMediaType;
         private static int storedFullPageWidth, storedFullPageHeight;
+        // Links and results from the live page that produced the saved image.
+        // Read-only view calls return this snapshot without waking the browser.
+        private static List<Dictionary<string, object>> storedLinks = new List<Dictionary<string, object>>();
+        private static List<Dictionary<string, object>> storedResults = new List<Dictionary<string, object>>();
+        private static string storedSessionBrowser, storedSessionTitle;
+        // URLs of the latest search results, kept apart from the live browser
+        // so browser_fetch({result:N}) can retry after the browser was reset.
+        private static List<string> lastResultUrls = new List<string>();
+        // Actual page address reached by opening a result; preferred over the
+        // search engine's redirect URL when retrying that result.
+        private static readonly Dictionary<int, string> resolvedResultUrls = new Dictionary<int, string>();
         // Top-left pixel of the next tile to return, or -1 when none is left.
         // Tiles go left to right, then top to bottom.
         private static int nextContinuationX = -1, nextContinuationY = -1;
         private static readonly Stopwatch RequestTimer = new Stopwatch();
         private static readonly List<string> TimingMarks = new List<string>();
         private static long LastTimingMark;
+        // Efficiency policy. -1 for the idle timeout disables automatic
+        // hibernation; 0 closes the private browser after every answered request.
+        private static readonly int IdleHibernateMs = ReadEnvInt("DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS", DefaultIdleHibernateMs, -1, 3600000);
+        private static readonly long MemoryBudgetBytes = (long)ReadEnvInt("DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB", DefaultMemoryBudgetMb, 0, 262144) * 1024L * 1024L;
+        private static readonly int MaxTabs = ReadEnvInt("DSH_BROWSER_SEARCH_MAX_TABS", DefaultMaxTabs, 2, 64);
+        private static string lastBrowser;
+        private static bool everHibernated;
+        private static Dictionary<string, object> lastHibernate;
+        // Logical tabs. Only the foreground tab ever has a native browser
+        // renderer (currentTab when active != null). Every other tab is a
+        // suspended record with title, URL and result count and costs no
+        // browser memory. Suspended pages reopen by URL when selected.
+        private sealed class LogicalTab
+        {
+            public string id, role, browser, url, title;
+            public int resultCount;
+            public DateTime lastUsedUtc;
+        }
+        private static readonly List<LogicalTab> tabs = new List<LogicalTab>();
+        private static LogicalTab currentTab;
+        private static int nextPageTabNumber = 1;
 
         private static void BeginTiming() { RequestTimer.Restart(); TimingMarks.Clear(); LastTimingMark = 0; }
         private static void MarkTiming(string label)
@@ -108,6 +189,14 @@ namespace BrowserSearch.Host
         }
 
         private static bool BudgetExpired() { return RequestTimer.ElapsedMilliseconds >= RequestBudgetMs; }
+
+        private static int ReadEnvInt(string name, int fallback, int min, int max)
+        {
+            int value;
+            string raw = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrWhiteSpace(raw) || !int.TryParse(raw.Trim(), NumberStyles.Integer, Inv, out value)) return fallback;
+            return Math.Max(min, Math.Min(max, value));
+        }
 
         private static int Main(string[] args)
         {
@@ -142,13 +231,43 @@ namespace BrowserSearch.Host
             if (!Native.SetThreadDesktop(desktop)) throw new InvalidOperationException("SetThreadDesktop failed: " + Marshal.GetLastWin32Error());
             Console.WriteLine(Json.Serialize(new Dictionary<string, object> { { "ready", true }, { "version", Version }, { "desktop", "isolated" }, { "pid", Process.GetCurrentProcess().Id } }));
             Console.Out.Flush();
-            string line;
-            while ((line = Console.ReadLine()) != null)
+            // Read stdin on a helper thread so the UI-automation thread can
+            // enforce the idle hibernation deadline between requests.
+            var input = new BlockingCollection<string>();
+            var reader = new Thread(delegate()
             {
+                try
+                {
+                    string incoming;
+                    while ((incoming = Console.ReadLine()) != null) input.Add(incoming);
+                }
+                catch { }
+                finally { input.CompleteAdding(); }
+            });
+            reader.IsBackground = true;
+            reader.Start();
+            DateTime idleSince = DateTime.UtcNow;
+            string line;
+            while (true)
+            {
+                if (!input.TryTake(out line, 50))
+                {
+                    if (input.IsCompleted) break;
+                    if (active != null && IdleHibernateMs >= 0 && (DateTime.UtcNow - idleSince).TotalMilliseconds >= IdleHibernateMs)
+                        HibernateBrowser("idle-timeout");
+                    continue;
+                }
                 if (line.Trim().Length == 0) continue;
+                // The previous response has been delivered before the next
+                // request arrives. Free its derived crops and any stale native
+                // downloads while keeping the saved full-page original needed
+                // by continuation, region and full_page:true reads.
+                CleanupTransientFiles();
                 Dictionary<string, object> req = null;
                 Dictionary<string, object> res = new Dictionary<string, object>();
                 BeginTiming();
+                bool hibernateAfterResponse = false;
+                bool quit = false;
                 try
                 {
                     req = Json.Deserialize<Dictionary<string, object>>(line);
@@ -162,11 +281,18 @@ namespace BrowserSearch.Host
                         case "view": res = View(req, res); break;
                         case "find": res = Find(req, res); break;
                         case "fullpage": res = FullPage(req, res); break;
+                        case "tabs": res = Tabs(req, res); break;
                         case "close": CloseBrowser(); res["closed"] = true; break;
-                        case "quit": CloseBrowser(); res["closing"] = true; break;
+                        case "quit": CloseBrowser(); res["closing"] = true; quit = true; break;
                         default: throw new ArgumentException("Unknown operation: " + op);
                     }
                     res["ok"] = true;
+                    if (op != "ping" && op != "close" && !quit)
+                    {
+                        bool overBudget;
+                        AttachResourceStats(res, out overBudget);
+                        hibernateAfterResponse = overBudget;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -177,7 +303,14 @@ namespace BrowserSearch.Host
                 res["durationMs"] = RequestTimer.ElapsedMilliseconds;
                 Console.WriteLine(Json.Serialize(res));
                 Console.Out.Flush();
-                if (req != null && Str(req, "op") == "quit") break;
+                if (quit) break;
+                // Only real browser work extends the idle deadline. Metadata
+                // calls (ping, tabs list, close of a suspended tab) and reads
+                // of a saved screenshot must not keep a hot browser alive.
+                object usedLive;
+                if (active != null && res.TryGetValue("usedLiveBrowser", out usedLive) && usedLive is bool && (bool)usedLive)
+                    idleSince = DateTime.UtcNow;
+                if (hibernateAfterResponse && active != null) HibernateBrowser("memory-budget");
             }
             CloseBrowser();
             try { Native.CloseDesktop(desktop); } catch { }
@@ -212,6 +345,130 @@ namespace BrowserSearch.Host
             return dict;
         }
 
+        private sealed class ResourceStats
+        {
+            public int browserProcesses;
+            public long browserWorkingSet, browserPrivate, hostWorkingSet, hostPrivate;
+            public long totalWorkingSet { get { return hostWorkingSet + browserWorkingSet; } }
+            public long totalPrivate { get { return hostPrivate + browserPrivate; } }
+        }
+
+        // Walk the browser's process tree using a Toolhelp snapshot. Browser
+        // children (content, GPU, utility) do not share the main process command
+        // line, so filtering by command line would undercount memory badly.
+        private static ResourceStats MeasureResources()
+        {
+            var stats = new ResourceStats();
+            try
+            {
+                using (Process self = Process.GetCurrentProcess())
+                {
+                    self.Refresh();
+                    stats.hostWorkingSet = self.WorkingSet64;
+                    stats.hostPrivate = self.PrivateMemorySize64;
+                }
+            }
+            catch { }
+            BrowserSession s = active;
+            if (s == null) return stats;
+            try
+            {
+                var children = new Dictionary<int, List<int>>();
+                IntPtr snapshot = Native.CreateToolhelp32Snapshot(0x00000002, 0);
+                if (snapshot != IntPtr.Zero && snapshot != new IntPtr(-1))
+                {
+                    try
+                    {
+                        var entry = new Native.PROCESSENTRY32();
+                        entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.PROCESSENTRY32));
+                        if (Native.Process32First(snapshot, ref entry))
+                        {
+                            do
+                            {
+                                int pid = (int)entry.th32ProcessID, ppid = (int)entry.th32ParentProcessID;
+                                List<int> list;
+                                if (!children.TryGetValue(ppid, out list)) { list = new List<int>(); children[ppid] = list; }
+                                list.Add(pid);
+                            } while (Native.Process32Next(snapshot, ref entry));
+                        }
+                    }
+                    finally { Native.CloseHandle(snapshot); }
+                }
+                var queue = new Queue<int>();
+                var seen = new HashSet<int>();
+                queue.Enqueue(s.pid);
+                while (queue.Count > 0)
+                {
+                    int pid = queue.Dequeue();
+                    if (pid <= 0 || !seen.Add(pid)) continue;
+                    try
+                    {
+                        using (Process p = Process.GetProcessById(pid))
+                        {
+                            if (p.HasExited) continue;
+                            stats.browserProcesses++;
+                            stats.browserWorkingSet += p.WorkingSet64;
+                            stats.browserPrivate += p.PrivateMemorySize64;
+                        }
+                    }
+                    catch { }
+                    List<int> kids;
+                    if (children.TryGetValue(pid, out kids))
+                        foreach (int kid in kids) queue.Enqueue(kid);
+                }
+            }
+            catch { }
+            return stats;
+        }
+
+        private static Dictionary<string, object> ResourceInfo(ResourceStats m)
+        {
+            return new Dictionary<string, object>
+            {
+                { "liveNativeTabs", active != null ? 1 : 0 },
+                { "liveBrowser", active != null },
+                { "browser", active != null ? active.browser : lastBrowser },
+                { "browserProcesses", m.browserProcesses },
+                { "browserWorkingSetBytes", m.browserWorkingSet },
+                { "browserPrivateBytes", m.browserPrivate },
+                { "hostWorkingSetBytes", m.hostWorkingSet },
+                { "hostPrivateBytes", m.hostPrivate },
+                { "totalWorkingSetBytes", m.totalWorkingSet },
+                { "totalPrivateBytes", m.totalPrivate },
+                { "idleTimeoutMs", IdleHibernateMs },
+                { "memoryBudgetBytes", MemoryBudgetBytes },
+                { "maxTabs", MaxTabs },
+                { "lastHibernate", lastHibernate }
+            };
+        }
+
+        private static Dictionary<string, object> AttachResourceStats(Dictionary<string, object> res, out bool overBudget)
+        {
+            ResourceStats stats = MeasureResources();
+            Dictionary<string, object> info = ResourceInfo(stats);
+            overBudget = active != null && MemoryBudgetBytes > 0 && stats.totalPrivate > MemoryBudgetBytes;
+            if (overBudget) info["hibernateAfterResponse"] = true;
+            res["resources"] = info;
+            return info;
+        }
+
+        private static Dictionary<string, object> EfficiencyPolicy()
+        {
+            return new Dictionary<string, object>
+            {
+                { "tabModel", "single-live-native-tab-with-suspended-logical-tabs" },
+                { "maxTabs", MaxTabs },
+                { "idleHibernateMs", IdleHibernateMs },
+                { "memoryBudgetMb", MemoryBudgetBytes / (1024L * 1024L) },
+                { "memoryBudgetBytes", MemoryBudgetBytes },
+                { "idleHibernateDisabled", IdleHibernateMs < 0 },
+                { "hibernateAfterEveryRequest", IdleHibernateMs == 0 },
+                { "configEnvironment", new[] { "DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS", "DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB", "DSH_BROWSER_SEARCH_MAX_TABS" } },
+                { "hibernatedSinceLastRequest", everHibernated },
+                { "lastHibernate", lastHibernate }
+            };
+        }
+
         private static Dictionary<string, object> Ping(Dictionary<string, object> res)
         {
             res["version"] = Version;
@@ -231,6 +488,9 @@ namespace BrowserSearch.Host
             res["defaultPolicy"] = "Firefox/Edge native full-page screenshot when both sides fit within 2048px; otherwise a bounded snapshot of the first tile with browser_view({continuation:true}) for unseen tiles. full_page:true is an explicit whole-page opt-in.";
             res["browsers"] = InstalledBrowsers();
             res["running"] = active == null ? null : SessionInfo(active);
+            res["efficiency"] = EfficiencyPolicy();
+            bool overBudget;
+            AttachResourceStats(res, out overBudget);
             res["screenReadersNote"] = "UIA is used for native browser controls; no document text is returned as a page representation.";
             return res;
         }
@@ -361,17 +621,49 @@ namespace BrowserSearch.Host
             else
             {
                 string firstRun = browser == "edge" ? "msEdgeFirstRunExperience," : "";
+                // Do not disable component extensions or background networking
+                // here: that saved renderer processes but made Google's Edge
+                // search consistently present a captcha in testing. The same
+                // instance stays warm during a burst and is closed on
+                // hibernation, which releases the full tree without changing
+                // what Google sees.
                 cmd = "\"" + exe + "\" --user-data-dir=\"" + profile + "\" --no-first-run --no-default-browser-check --disable-sync --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --force-device-scale-factor=1.30 --disable-features=" + firstRun + "CalculateNativeWinOcclusion --window-size=" + logicalWidth + "," + logicalHeight + " --window-position=-24000,80 --new-window --lang=en-US \"" + initialUrl + "\"";
             }
             var before = BrowserWindows(browser);
             var si = new Native.STARTUPINFO();
             si.cb = Marshal.SizeOf(typeof(Native.STARTUPINFO));
             si.lpDesktop = Marshal.StringToHGlobalUni("WinSta0\\" + desktopName);
+            // Assign the suspended browser to a kill-on-close job before it can
+            // spawn content, GPU or utility processes. TerminateJobObject then
+            // releases the whole private tree, not only the window process.
+            IntPtr job = Native.CreateJobObject(IntPtr.Zero, null);
+            if (job != IntPtr.Zero)
+            {
+                var limits = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+                limits.BasicLimitInformation.LimitFlags = 0x00002000; // KILL_ON_JOB_CLOSE
+                if (!Native.SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(typeof(Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+                {
+                    Native.CloseHandle(job); job = IntPtr.Zero;
+                }
+            }
             Native.PROCESS_INFORMATION pi;
-            if (!Native.CreateProcess(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false, 0x00000008, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi))
+            if (!Native.CreateProcess(null, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false, 0x0000000C, IntPtr.Zero, Path.GetDirectoryName(exe), ref si, out pi))
+            {
+                if (job != IntPtr.Zero) Native.CloseHandle(job);
+                Marshal.FreeHGlobal(si.lpDesktop);
                 throw new InvalidOperationException("CreateProcess failed: " + Marshal.GetLastWin32Error());
+            }
             MarkTiming("createProcess");
             Marshal.FreeHGlobal(si.lpDesktop);
+            if (job != IntPtr.Zero && !Native.AssignProcessToJobObject(job, pi.hProcess))
+            {
+                // Some hosted environments put the host itself in a job that
+                // does not allow nested assignment. Fall back to window close
+                // plus root-process termination instead of an unbound job.
+                Native.CloseHandle(job);
+                job = IntPtr.Zero;
+            }
+            Native.ResumeThread(pi.hThread);
             Native.CloseHandle(pi.hThread); Native.CloseHandle(pi.hProcess);
             IntPtr hwnd = IntPtr.Zero;
             var deadline = DateTime.UtcNow.AddSeconds(40);
@@ -387,11 +679,16 @@ namespace BrowserSearch.Host
                 }
                 if (hwnd == IntPtr.Zero) Thread.Sleep(25);
             }
-            if (hwnd == IntPtr.Zero) throw new TimeoutException("Browser did not open a window");
+            if (hwnd == IntPtr.Zero)
+            {
+                if (job != IntPtr.Zero) { Native.TerminateJobObject(job, 1); Native.CloseHandle(job); }
+                throw new TimeoutException("Browser did not open a window");
+            }
             MarkTiming("waitWindow");
             uint pid; Native.GetWindowThreadProcessId(hwnd, out pid);
-            var s = new BrowserSession { browser = browser, executable = exe, profile = profile, pid = (int)pid, rootPid = pi.dwProcessId, hwnd = hwnd, width = 1440, height = 900 };
+            var s = new BrowserSession { browser = browser, executable = exe, profile = profile, pid = (int)pid, rootPid = pi.dwProcessId, hwnd = hwnd, width = 1440, height = 900, job = job };
             active = s;
+            lastBrowser = browser;
             if (browser == "firefox") ThreadPool.QueueUserWorkItem(delegate { try { DismissFirefoxOnboarding(hwnd, 1800); } catch { } });
             MarkTiming("browserReady");
             return s;
@@ -433,14 +730,136 @@ namespace BrowserSearch.Host
 
         private static BrowserSession EnsureBrowser(string requested, string initialUrl = null)
         {
-            if (requested == null || requested == "auto") requested = active != null ? active.browser : (FindExe("firefox") != null ? "firefox" : FindExe("edge") != null ? "edge" : "auto");
-            if (requested == "auto") throw new InvalidOperationException("No supported browser is installed");
+            requested = ResolveBrowserName(requested);
             if (active != null && active.browser == requested && Native.IsWindow(active.hwnd)) return active;
             CloseBrowser();
             MarkTiming("closeOld");
             BrowserSession started = StartBrowser(requested, requested, initialUrl);
             MarkTiming("startup");
             return started;
+        }
+
+        private static string ResolveBrowserName(string requested)
+        {
+            if (requested == "firefox" || requested == "edge") return requested;
+            if (active != null) return active.browser;
+            if (lastBrowser != null && FindExe(lastBrowser) != null) return lastBrowser;
+            if (FindExe("firefox") != null) return "firefox";
+            if (FindExe("edge") != null) return "edge";
+            throw new InvalidOperationException("No supported browser is installed");
+        }
+
+        private static string RestoreUrl()
+        {
+            return currentTab != null && IsHttpUrl(currentTab.url) ? currentTab.url : null;
+        }
+
+        private static LogicalTab FindTab(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return null;
+            foreach (LogicalTab tab in tabs) if (string.Equals(tab.id, id.Trim(), StringComparison.OrdinalIgnoreCase)) return tab;
+            return null;
+        }
+
+        private static void EnforceTabLimit()
+        {
+            while (tabs.Count > MaxTabs)
+            {
+                LogicalTab victim = null;
+                foreach (LogicalTab tab in tabs)
+                {
+                    if (tab == currentTab || tab.role == "search") continue;
+                    if (victim == null || tab.lastUsedUtc < victim.lastUsedUtc) victim = tab;
+                }
+                if (victim == null)
+                {
+                    foreach (LogicalTab tab in tabs)
+                    {
+                        if (tab == currentTab) continue;
+                        if (victim == null || tab.lastUsedUtc < victim.lastUsedUtc) victim = tab;
+                    }
+                }
+                if (victim == null) break;
+                tabs.Remove(victim);
+            }
+        }
+
+        private static LogicalTab BeginSearchTab(string url, string browser)
+        {
+            LogicalTab tab = FindTab("search");
+            if (tab == null)
+            {
+                tab = new LogicalTab { id = "search", role = "search" };
+                tabs.Add(tab);
+            }
+            tab.browser = browser;
+            tab.url = url;
+            tab.lastUsedUtc = DateTime.UtcNow;
+            currentTab = tab;
+            return tab;
+        }
+
+        private static LogicalTab CreatePageTab(string url, string browser)
+        {
+            LogicalTab tab = new LogicalTab
+            {
+                id = "page-" + (nextPageTabNumber++), role = "page",
+                browser = browser, url = IsHttpUrl(url) ? url : "",
+                title = "Loading…", lastUsedUtc = DateTime.UtcNow
+            };
+            tabs.Add(tab);
+            currentTab = tab;
+            EnforceTabLimit();
+            return tab;
+        }
+
+        private static void RemoveTab(LogicalTab tab)
+        {
+            if (tab == null) return;
+            tabs.Remove(tab);
+            if (currentTab == tab) currentTab = null;
+        }
+
+        private static Dictionary<string, object> TabInfo(LogicalTab tab)
+        {
+            if (tab == null) return null;
+            string state = tab == currentTab ? (active != null ? "live" : "hibernated") : "suspended";
+            return new Dictionary<string, object>
+            {
+                { "id", tab.id }, { "role", tab.role }, { "browser", tab.browser },
+                { "title", tab.title ?? "" }, { "url", tab.url ?? "" }, { "resultCount", tab.resultCount },
+                { "state", state }, { "foreground", tab == currentTab }, { "nativeRenderer", state == "live" },
+                { "lastUsedUtc", tab.lastUsedUtc.ToString("o", Inv) }
+            };
+        }
+
+        private static List<Dictionary<string, object>> TabList()
+        {
+            var list = new List<Dictionary<string, object>>();
+            foreach (LogicalTab tab in tabs) list.Add(TabInfo(tab));
+            return list;
+        }
+
+        private static void AttachTabMetadata(Dictionary<string, object> res, LogicalTab tab = null)
+        {
+            LogicalTab target = tab ?? currentTab;
+            if (target != null) res["tab"] = TabInfo(target);
+            res["tabs"] = TabList();
+            res["foregroundTabId"] = currentTab != null ? currentTab.id : null;
+        }
+
+        private static BrowserSession EnsureLiveBrowserForPage(string requested)
+        {
+            bool alreadyLive = CanReuseActive(requested);
+            BrowserSession s = EnsureBrowser(requested, RestoreUrl());
+            if (!alreadyLive)
+            {
+                if (s.browser == "firefox") WaitForPageSettled(s, 15000, false);
+                else WaitForStableTitle(s, 9000, 180);
+                BudgetSleep(220);
+            }
+            if (currentTab != null) currentTab.browser = s.browser;
+            return s;
         }
 
         private static Dictionary<string, object> SessionInfo(BrowserSession s)
@@ -528,12 +947,64 @@ namespace BrowserSearch.Host
         {
             string t = (title ?? "").Trim();
             if (t.Length == 0) return false;
-            if (t == "Mozilla Firefox" || t == "Microsoft Edge" || t == "Google" || t == "New Tab" || t == "Новая вкладка" || t == "about:blank") return false;
+            if (t == "Mozilla Firefox" || t == "Microsoft Edge" || t == "Google" || t == "New Tab" || t == "New tab" || t == "Новая вкладка" || t == "about:blank") return false;
+            // Edge briefly titles a freshly created private window
+            // "Untitled - Profile 1 - Microsoft Edge" before the document
+            // supplies its title. Capturing then gives a generic session title.
+            if (t.StartsWith("Untitled - ", StringComparison.OrdinalIgnoreCase)) return false;
             if (t.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || t.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return false;
             if (t.StartsWith("Google —", StringComparison.Ordinal) || t.StartsWith("Google - Personal", StringComparison.Ordinal)) return false;
             return true;
         }
 
+        // Firefox replaces its enabled Reload toolbar button with a disabled
+        // button or nothing while a navigation is in progress. Waiting for the
+        // enabled button to come back avoids capturing an old page or opening
+        // Screenshot while the new document is still loading (which can leave
+        // the preview panel empty). The title is not reliable here: different
+        // pages can share a title, and slow pages can keep a placeholder title.
+        private static bool ReloadButtonReady(BrowserSession s)
+        {
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(s.hwnd);
+                AutomationElement reload = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "reload-button"));
+                if (reload == null || !reload.Current.IsEnabled) return false;
+                string address = ReadAddress(s);
+                return !string.IsNullOrWhiteSpace(address) && address != "about:blank" && !address.StartsWith("about:", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        private static void WaitForPageSettled(BrowserSession s, int maxMs, bool requireTransition = true)
+        {
+            if (s.browser != "firefox") return;
+            var sw = Stopwatch.StartNew();
+            string logged = null;
+            bool sawNotReady = false;
+            bool ready = false;
+            while (sw.ElapsedMilliseconds < maxMs)
+            {
+                if (BudgetExpired()) return;
+                if (debugTiming)
+                {
+                    string current = TitleOf(s.hwnd);
+                    if (current != logged) { Console.Error.WriteLine("TITLE " + sw.ElapsedMilliseconds.ToString(Inv) + "ms " + current); logged = current; }
+                }
+                bool nowReady = ReloadButtonReady(s);
+                if (!nowReady) sawNotReady = true;
+                else if (!requireTransition || sawNotReady || sw.ElapsedMilliseconds >= 1500)
+                {
+                    ready = true;
+                    break;
+                }
+                Thread.Sleep(30);
+            }
+            if (debugTiming) Console.Error.WriteLine("PAGE_SETTLED " + sw.ElapsedMilliseconds.ToString(Inv) + "ms ready=" + ready + " sawNotReady=" + sawNotReady);
+        }
+
+        // Edge has no Firefox toolbar Reload control in its accessibility tree;
+        // keep the title-based readiness check used for Chromium navigations.
         private static void WaitForStableTitle(BrowserSession s, int maxMs, int stableMs)
         {
             var sw = Stopwatch.StartNew();
@@ -550,37 +1021,231 @@ namespace BrowserSearch.Host
             }
         }
 
+        // Google publishes its title before result links finish rendering. A
+        // fixed 2.2 second sleep made every search pay for the slowest layout.
+        // Wait for the accessibility tree to expose real result links and stay
+        // unchanged for a few frames instead. If the layout is unknown or the
+        // page is a captcha/interstitial, fall back to the old upper bound so
+        // the capture is never started earlier than before.
+        private static void WaitForSearchResultsReady(BrowserSession s, int maxMs = 2200)
+        {
+            var sw = Stopwatch.StartNew();
+            int lastCount = -1;
+            long stableSince = 0;
+            while (sw.ElapsedMilliseconds < maxMs && !BudgetExpired())
+            {
+                int count = Results(s.hwnd).Count;
+                if (count != lastCount)
+                {
+                    if (debugTiming) Console.Error.WriteLine("SEARCH_RESULTS " + sw.ElapsedMilliseconds.ToString(Inv) + "ms count=" + count);
+                    lastCount = count;
+                    stableSince = sw.ElapsedMilliseconds;
+                }
+                bool stableLongEnough = sw.ElapsedMilliseconds - stableSince >= 160;
+                if (stableLongEnough && lastCount >= 3) break;
+                if (stableLongEnough && lastCount == 0 && sw.ElapsedMilliseconds >= 450) break;
+                Thread.Sleep(50);
+            }
+            if (debugTiming) Console.Error.WriteLine("SEARCH_RESULTS_READY " + sw.ElapsedMilliseconds.ToString(Inv) + "ms count=" + lastCount);
+        }
+
+        // Clicking a result asynchronously lets the host stop waiting on a
+        // blocked UIA Invoke call. The old page can briefly present a generic
+        // window title ("Mozilla Firefox") before the destination paints, so a
+        // completed Reload-button cycle alone is not enough. Require a real,
+        // changed title and (in Firefox) the enabled Reload button to stay
+        // stable for a few frames before capturing the destination.
+        private static void WaitForResultDestinationReady(BrowserSession s, string oldTitle, int maxMs)
+        {
+            var sw = Stopwatch.StartNew();
+            string stableTitle = null;
+            long stableSince = 0;
+            while (sw.ElapsedMilliseconds < maxMs && !BudgetExpired())
+            {
+                string title = TitleOf(s.hwnd);
+                bool realTitle = LooksLikeLoadedTitle(title) && !string.Equals(title, oldTitle, StringComparison.Ordinal);
+                bool ready = realTitle && (s.browser != "firefox" || ReloadButtonReady(s));
+                if (!ready) { stableTitle = null; stableSince = 0; }
+                else if (title != stableTitle) { stableTitle = title; stableSince = sw.ElapsedMilliseconds; }
+                else if (sw.ElapsedMilliseconds - stableSince >= 180) break;
+                Thread.Sleep(35);
+            }
+            if (debugTiming) Console.Error.WriteLine("RESULT_DESTINATION_READY " + sw.ElapsedMilliseconds.ToString(Inv) + "ms title=" + TitleOf(s.hwnd));
+        }
+
         private static Dictionary<string, object> Search(Dictionary<string, object> req, Dictionary<string, object> res)
         {
             string query = Str(req, "query");
             if (string.IsNullOrWhiteSpace(query)) throw new ArgumentException("query is required");
             ClearStoredFullPage();
+            lastResultUrls = new List<string>();
+            resolvedResultUrls.Clear();
             string requested = Str(req, "browser");
-            bool reused = CanReuseActive(requested);
-            string targetBrowser = reused ? active.browser : (requested == "firefox" || requested == "edge" ? requested : (FindExe("firefox") != null ? "firefox" : "edge"));
-            // A cold call opens the results URL directly, so startup overlaps with
-            // navigation. A warm call types the URL into the address bar. Edge gets
-            // the lighter web-results view (udm=14), which fits the request budget;
-            // Firefox uses the normal Google results page.
-            string searchUrl = "https://www.google.com/search?q=" + Uri.EscapeDataString(query);
-            if (targetBrowser == "edge") searchUrl += "&udm=14&hl=en";
-            BrowserSession s = EnsureBrowser(requested, searchUrl);
-            MarkTiming("ensure");
-            if (reused)
+            for (int attempt = 0; ; attempt++)
             {
-                SetAddress(searchUrl, s);
-                MarkTiming("setAddress");
+                bool reused = CanReuseActive(requested);
+                string targetBrowser = ResolveBrowserName(requested);
+                // A cold call opens the results URL directly, so startup overlaps with
+                // navigation. A warm call types the URL into the address bar. Edge gets
+                // the lighter web-results view (udm=14), which fits the request budget;
+                // Firefox uses the normal Google results page.
+                string searchUrl = "https://www.google.com/search?q=" + Uri.EscapeDataString(query);
+                if (targetBrowser == "edge") searchUrl += "&udm=14&hl=en";
+                BrowserSession s = EnsureBrowser(requested, searchUrl);
+                MarkTiming("ensure");
+                if (reused)
+                {
+                    SetAddress(searchUrl, s);
+                    MarkTiming("setAddress");
+                }
+                WaitForTitle(s, t => t.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0, 0, 10000);
+                MarkTiming("waitTitle");
+                if (s.browser == "firefox")
+                {
+                    WaitForPageSettled(s, 15000, false);
+                    MarkTiming("pageSettled");
+                }
+                // Google sets the title before results and scripts finish. Wait
+                // for actual result rows instead of always sleeping 2.2 seconds.
+                WaitForSearchResultsReady(s);
+                MarkTiming("searchReady");
+                try
+                {
+                    BeginSearchTab(searchUrl, s.browser);
+                    Dictionary<string, object> described = Describe(s, req, res, "search");
+                    MarkTiming("describe");
+                    CacheSearchResults(res);
+                    return described;
+                }
+                catch (Exception)
+                {
+                    // A transient native preview failure closed the browser. Retry
+                    // the same search once from a fresh browser when budget allows.
+                    if (attempt >= 1 || active != null || BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs / 2) throw;
+                    MarkTiming("searchCaptureRetry");
+                }
             }
-            WaitForTitle(s, t => t.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0, 0, 10000);
-            MarkTiming("waitTitle");
-            // Google sets the title before results and scripts finish. Starting a
-            // native capture too early can stall Firefox or slow Edge down, so
-            // wait for the live results to settle.
-            BudgetSleep(2200);
-            MarkTiming("searchSettle");
-            Dictionary<string, object> described = Describe(s, req, res, "search");
-            MarkTiming("describe");
-            return described;
+        }
+
+        private static void CacheSearchResults(Dictionary<string, object> res)
+        {
+            lastResultUrls = new List<string>();
+            resolvedResultUrls.Clear();
+            object raw;
+            if (!res.TryGetValue("results", out raw)) return;
+            var rows = raw as List<Dictionary<string, object>>;
+            if (rows == null) return;
+            foreach (var row in rows)
+            {
+                object url;
+                lastResultUrls.Add(row.TryGetValue("url", out url) && url != null ? Convert.ToString(url, Inv) : null);
+            }
+        }
+
+        private static bool IsHttpUrl(string value)
+        {
+            Uri uri;
+            return !string.IsNullOrWhiteSpace(value) && Uri.TryCreate(value, UriKind.Absolute, out uri) && (uri.Scheme == "http" || uri.Scheme == "https");
+        }
+
+        // Firefox's address bar exposes https pages without the scheme, for
+        // example "www.example.com/page". Normalize that for direct retries.
+        private static string HttpUrlFromAddress(string value)
+        {
+            string text = (value ?? "").Trim();
+            if (IsHttpUrl(text)) return text;
+            if (text.Length == 0 || text.IndexOf(' ') >= 0 || text.StartsWith("about:", StringComparison.OrdinalIgnoreCase)) return null;
+            string candidate = text.StartsWith("//", StringComparison.Ordinal) ? "https:" + text : "https://" + text;
+            Uri uri;
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out uri) || string.IsNullOrEmpty(uri.Host) || uri.Host.IndexOf('.') < 0) return null;
+            return uri.AbsoluteUri;
+        }
+
+        private static string CachedResultUrl(int index)
+        {
+            string resolved;
+            if (resolvedResultUrls.TryGetValue(index, out resolved) && IsHttpUrl(resolved)) return resolved;
+            if (index >= 1 && index <= lastResultUrls.Count && IsHttpUrl(lastResultUrls[index - 1])) return lastResultUrls[index - 1];
+            return null;
+        }
+
+        private static string ReadAddress(BrowserSession s)
+        {
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(s.hwnd);
+                AutomationElement bar = null;
+                if (s.browser == "firefox")
+                    bar = root.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.AutomationIdProperty, "urlbar-input"));
+                else
+                {
+                    var edits = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+                    foreach (AutomationElement edit in edits)
+                    {
+                        try { if (edit.Current.ClassName == "OmniboxViewViews") { bar = edit; break; } } catch { }
+                    }
+                }
+                object pattern;
+                if (bar == null || !bar.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) return null;
+                return ((ValuePattern)pattern).Current.Value;
+            }
+            catch { return null; }
+        }
+
+        private static Dictionary<string, object> FetchUrl(string url, string requested, Dictionary<string, object> req, Dictionary<string, object> res, bool allowRetry = true, LogicalTab targetTab = null)
+        {
+            Uri uri;
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+                throw new ArgumentException("url must be an absolute http(s) URL");
+            if (targetTab != null)
+            {
+                currentTab = targetTab;
+                targetTab.url = uri.AbsoluteUri;
+                targetTab.title = "Loading…";
+                targetTab.lastUsedUtc = DateTime.UtcNow;
+            }
+            for (int attempt = 0; ; attempt++)
+            {
+                bool reused = CanReuseActive(requested);
+                BrowserSession s = EnsureBrowser(requested, uri.AbsoluteUri);
+                MarkTiming("ensure");
+                if (reused)
+                {
+                    string old = TitleOf(s.hwnd);
+                    SetAddress(uri.AbsoluteUri, s);
+                    MarkTiming("setAddress");
+                    if (s.browser == "firefox") WaitForPageSettled(s, 15000);
+                    else WaitForTitle(s, t => LooksLikeLoadedTitle(t) && t != old, 0, 3500);
+                }
+                else
+                {
+                    if (s.browser == "firefox") WaitForPageSettled(s, 15000);
+                    else WaitForStableTitle(s, 9000, 180);
+                }
+                MarkTiming("waitTitle");
+                BudgetSleep(250);
+                MarkTiming("navigationSettle");
+                if (currentTab != null)
+                {
+                    currentTab.browser = s.browser;
+                    string landed = HttpUrlFromAddress(ReadAddress(s));
+                    if (landed != null) currentTab.url = landed;
+                }
+                try
+                {
+                    Dictionary<string, object> described = Describe(s, req, res, "fetch");
+                    MarkTiming("describe");
+                    return described;
+                }
+                catch (Exception)
+                {
+                    // A failed native capture closes the private browser. If
+                    // enough of the request budget remains, open the same URL
+                    // once in a fresh browser instead of making the user retry.
+                    if (!allowRetry || attempt >= 1 || active != null || BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs / 2) throw;
+                    MarkTiming("captureRetry");
+                }
+            }
         }
 
         private static Dictionary<string, object> Fetch(Dictionary<string, object> req, Dictionary<string, object> res)
@@ -589,48 +1254,150 @@ namespace BrowserSearch.Host
             ClearStoredFullPage();
             if (resultIndex > 0)
             {
-                BrowserSession current = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
-                string before = TitleOf(current.hwnd);
-                if (!InvokeResult(current.hwnd, resultIndex)) throw new InvalidOperationException("Search result #" + resultIndex + " is not available in the current browser page");
-                MarkTiming("invokeResult");
-                WaitForTitle(current, t => !string.IsNullOrEmpty(t) && t != before, 0, 3500);
-                MarkTiming("waitTitle");
-                BudgetSleep(1050);
-                MarkTiming("navigationSettle");
-                Dictionary<string, object> resulted = Describe(current, req, res, "fetch");
-                MarkTiming("describe");
-                return resulted;
+                string requested = Str(req, "browser");
+                BrowserSession current = active != null && Native.IsWindow(active.hwnd) && CanReuseActive(requested) ? active : null;
+                if (current != null)
+                {
+                    string before = TitleOf(current.hwnd);
+                    LogicalTab previous = currentTab;
+                    if (InvokeResult(current.hwnd, resultIndex, true))
+                    {
+                        LogicalTab pageTab = CreatePageTab(CachedResultUrl(resultIndex) ?? "", current.browser);
+                        MarkTiming("invokeResult");
+                        try
+                        {
+                            if (current.browser == "firefox") WaitForPageSettled(current, 15000);
+                            else WaitForTitle(current, t => !string.IsNullOrEmpty(t) && t != before, 0, 3500);
+                            WaitForResultDestinationReady(current, before, current.browser == "firefox" ? 3500 : 3000);
+                            MarkTiming("waitTitle");
+                            BudgetSleep(250);
+                            MarkTiming("navigationSettle");
+                            // Remember where the click actually led. If the native
+                            // capture fails and the host closes this browser, the
+                            // next browser_fetch({result:N}) can open that page again.
+                            string reached = HttpUrlFromAddress(ReadAddress(current));
+                            if (reached != null)
+                            {
+                                resolvedResultUrls[resultIndex] = reached;
+                                pageTab.url = reached;
+                            }
+                            try
+                            {
+                                Dictionary<string, object> opened = Describe(current, req, res, "fetch");
+                                MarkTiming("describe");
+                                return opened;
+                            }
+                            catch (Exception)
+                            {
+                                // The host closed this browser after a failed native
+                                // capture. Open the destination directly once in a
+                                // fresh browser rather than failing the whole call.
+                                if (active != null || reached == null || BudgetExpired() || RequestTimer.ElapsedMilliseconds >= RequestBudgetMs / 2) throw;
+                                MarkTiming("resultCaptureRetry");
+                                return FetchUrl(reached, requested, req, res, false, pageTab);
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            RemoveTab(pageTab);
+                            if (previous != null && tabs.Contains(previous)) currentTab = previous;
+                            throw;
+                        }
+                    }
+                }
+                string cached = CachedResultUrl(resultIndex);
+                if (cached == null)
+                {
+                    if (current != null)
+                        throw new InvalidOperationException("Search result #" + resultIndex + " is not available in the current browser page. Run browser_search again to refresh the results.");
+                    throw new InvalidOperationException("Search result #" + resultIndex + " is not available because no browser search results are open. Run browser_search first, then browser_fetch({result:" + resultIndex + "}).");
+                }
+                MarkTiming("resultFallback");
+                LogicalTab fallback = CreatePageTab(cached, ResolveBrowserName(requested));
+                try { return FetchUrl(cached, requested, req, res, true, fallback); }
+                catch
+                {
+                    RemoveTab(fallback);
+                    LogicalTab search = FindTab("search");
+                    if (search != null && currentTab == null) currentTab = search;
+                    throw;
+                }
             }
             string url = Str(req, "url");
-            Uri uri;
-            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
+            Uri parsed;
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out parsed) || (parsed.Scheme != "http" && parsed.Scheme != "https"))
                 throw new ArgumentException("url must be an absolute http(s) URL");
-            string requested = Str(req, "browser");
-            bool reused = CanReuseActive(requested);
-            BrowserSession s = EnsureBrowser(requested, uri.AbsoluteUri);
-            MarkTiming("ensure");
-            if (reused)
+            string requestedBrowser = Str(req, "browser");
+            LogicalTab previousTab = currentTab;
+            LogicalTab page = CreatePageTab(parsed.AbsoluteUri, ResolveBrowserName(requestedBrowser));
+            try { return FetchUrl(url, requestedBrowser, req, res, true, page); }
+            catch
             {
-                string old = TitleOf(s.hwnd);
-                SetAddress(uri.AbsoluteUri, s);
-                MarkTiming("setAddress");
-                WaitForTitle(s, t => !string.IsNullOrEmpty(t) && t != old, 0, 2800);
+                RemoveTab(page);
+                if (previousTab != null && tabs.Contains(previousTab)) currentTab = previousTab;
+                throw;
             }
-            else
+        }
+
+        private static Dictionary<string, object> Tabs(Dictionary<string, object> req, Dictionary<string, object> res)
+        {
+            string action = (Str(req, "action") ?? "list").Trim().ToLowerInvariant();
+            if (action == "list")
             {
-                WaitForStableTitle(s, 9000, 180);
+                res["kind"] = "tabs";
+                res["action"] = "list";
+                res["tabs"] = TabList();
+                res["foregroundTabId"] = currentTab != null ? currentTab.id : null;
+                res["liveNativeTabs"] = active != null && currentTab != null ? 1 : 0;
+                res["suspendedLogicalTabs"] = tabs.Count - (active != null && currentTab != null ? 1 : 0);
+                return res;
             }
-            MarkTiming("waitTitle");
-            BudgetSleep(1050);
-            MarkTiming("navigationSettle");
-            Dictionary<string, object> described = Describe(s, req, res, "fetch");
-            MarkTiming("describe");
-            return described;
+            string id = Str(req, "tab");
+            if (string.IsNullOrWhiteSpace(id)) throw new ArgumentException("tab id is required for browser_tabs action " + action + "; call browser_tabs({action:\"list\"}) first");
+            LogicalTab target = FindTab(id);
+            if (target == null) throw new ArgumentException("Unknown tab id \"" + id + "\". Call browser_tabs({action:\"list\"}) to refresh the tab list.");
+            if (action == "select")
+            {
+                if (!IsHttpUrl(target.url)) throw new InvalidOperationException("Tab \"" + target.id + "\" has no restorable http(s) URL yet. Repeat the search or fetch that created it.");
+                target.lastUsedUtc = DateTime.UtcNow;
+                currentTab = target;
+                Dictionary<string, object> opened = FetchUrl(target.url, target.browser, req, res, true, target);
+                opened["tabAction"] = "selected";
+                opened["tabs"] = TabList();
+                opened["foregroundTabId"] = target.id;
+                opened["liveNativeTabs"] = active != null ? 1 : 0;
+                opened["suspendedLogicalTabs"] = tabs.Count - (active != null ? 1 : 0);
+                return opened;
+            }
+            if (action == "close")
+            {
+                bool wasForeground = target == currentTab;
+                tabs.Remove(target);
+                if (wasForeground)
+                {
+                    currentTab = null;
+                    HibernateBrowser("tab-closed");
+                    ClearStoredFullPage();
+                    LogicalTab next = null;
+                    foreach (LogicalTab tab in tabs) if (next == null || tab.lastUsedUtc > next.lastUsedUtc) next = tab;
+                    currentTab = next;
+                }
+                res["kind"] = "tabs";
+                res["action"] = "close";
+                res["closedTab"] = target.id;
+                res["tabs"] = TabList();
+                res["foregroundTabId"] = currentTab != null ? currentTab.id : null;
+                res["liveNativeTabs"] = active != null && currentTab != null ? 1 : 0;
+                res["suspendedLogicalTabs"] = tabs.Count - (active != null && currentTab != null ? 1 : 0);
+                return res;
+            }
+            throw new ArgumentException("Unknown browser_tabs action \"" + action + "\". Use list, select or close.");
         }
 
         private static Dictionary<string, object> Describe(BrowserSession s, Dictionary<string, object> req, Dictionary<string, object> res, string kind)
         {
             res["kind"] = kind;
+            res["usedLiveBrowser"] = true;
             res["session"] = SessionInfo(s);
             res["clipboardUsed"] = false;
             res["inputMethod"] = "Windows UI Automation native value pattern + posted Enter";
@@ -661,15 +1428,30 @@ namespace BrowserSearch.Host
                     MarkTiming("snapshotCrop");
                 }
             }
-            res["links"] = Links(s.hwnd);
+            List<Dictionary<string, object>> links, results;
+            CollectPageData(s.hwnd, out links, out results);
             MarkTiming("links");
-            res["results"] = Results(s.hwnd);
+            res["links"] = links;
+            res["results"] = results;
             MarkTiming("results");
+            storedSessionBrowser = s.browser;
+            storedSessionTitle = TitleOf(s.hwnd);
+            storedLinks = links;
+            storedResults = results;
+            if (currentTab != null)
+            {
+                currentTab.browser = s.browser;
+                currentTab.title = storedSessionTitle;
+                currentTab.resultCount = results.Count;
+                currentTab.lastUsedUtc = DateTime.UtcNow;
+                AttachTabMetadata(res);
+            }
             return res;
         }
 
         private static void ClearStoredFullPage()
         {
+            string oldOriginal = storedFullPagePath;
             storedFullPagePath = null;
             storedFullPageEngine = null;
             storedFullPageMediaType = null;
@@ -677,6 +1459,14 @@ namespace BrowserSearch.Host
             storedFullPageHeight = 0;
             nextContinuationX = -1;
             nextContinuationY = -1;
+            storedLinks = new List<Dictionary<string, object>>();
+            storedResults = new List<Dictionary<string, object>>();
+            storedSessionBrowser = null;
+            storedSessionTitle = null;
+            if (!string.IsNullOrEmpty(oldOriginal))
+            {
+                try { if (File.Exists(oldOriginal)) File.Delete(oldOriginal); } catch { }
+            }
         }
 
         private static bool Ready(AutomationElement e)
@@ -825,7 +1615,7 @@ namespace BrowserSearch.Host
             InvokeNativeAsync(full, "Firefox Save full page");
             MarkTiming("ffFullInvoke");
 
-            AutomationElement download = WaitForAutomation(s.hwnd, FindFirefoxDownloadToolbar, 240000);
+            AutomationElement download = WaitForAutomation(s.hwnd, FindFirefoxDownloadToolbar, FirefoxPreviewTimeoutMs);
             if (download == null) throw new TimeoutException("Firefox did not finish rendering the full-page preview");
             MarkTiming("ffPreviewRendered");
             InvokeNativeAsync(download, "Firefox Download");
@@ -960,16 +1750,17 @@ namespace BrowserSearch.Host
 
         private static Dictionary<string, object> FullPage(Dictionary<string, object> req, Dictionary<string, object> res)
         {
-            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
+            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureLiveBrowserForPage(Str(req, "browser"));
             ClearStoredFullPage();
             res["kind"] = "view";
+            res["usedLiveBrowser"] = true;
             res["session"] = SessionInfo(s);
             res["clipboardUsed"] = false;
             res["pageScaleFactor"] = DefaultPageScale;
             res["image"] = CaptureNativeFullPage(s);
             ((Dictionary<string, object>)res["image"])["selection"] = "explicit-full";
-            res["links"] = Links(s.hwnd);
-            res["results"] = Results(s.hwnd);
+            AttachLivePageData(s, res);
+            AttachTabMetadata(res);
             return res;
         }
 
@@ -1165,9 +1956,27 @@ namespace BrowserSearch.Host
             return result;
         }
 
+        private static Dictionary<string, object> StoredSessionInfo()
+        {
+            return new Dictionary<string, object>
+            {
+                { "browser", storedSessionBrowser ?? (active != null ? active.browser : "unknown") },
+                { "title", storedSessionTitle ?? "" },
+                { "pid", active != null ? active.pid : -1 },
+                { "profileIsDedicated", true }, { "incognito", false },
+                { "live", active != null }, { "hibernated", active == null }
+            };
+        }
+
+        private static void AttachStoredPageData(Dictionary<string, object> res)
+        {
+            res["links"] = storedLinks ?? new List<Dictionary<string, object>>();
+            res["results"] = storedResults ?? new List<Dictionary<string, object>>();
+            AttachTabMetadata(res);
+        }
+
         private static Dictionary<string, object> View(Dictionary<string, object> req, Dictionary<string, object> res)
         {
-            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
             string scroll = Str(req, "scroll");
             int pages = Int(req, "pages", 1);
             bool wantsFull = Has(req, "full_page") && Convert.ToBoolean(req["full_page"]);
@@ -1177,65 +1986,51 @@ namespace BrowserSearch.Host
                 throw new ArgumentException("full_page and continuation cannot be combined with scroll; use region and zoom for an explicit crop of the live viewport");
             if (scroll == null && wantsFull && wantsContinuation)
                 throw new ArgumentException("Pass either full_page:true or continuation:true, not both");
-            if (scroll == null && wantsFull)
-            {
-                if (Has(req, "region") || Has(req, "zoom")) throw new ArgumentException("full_page:true returns the complete saved image unchanged; do not combine it with region or zoom");
-                Dictionary<string, object> whole = StoredFullPageResult("explicit-full");
-                nextContinuationX = -1;
-                nextContinuationY = -1;
-                res["kind"] = "view";
-                res["session"] = SessionInfo(s);
-                res["clipboardUsed"] = false;
-                res["pageScaleFactor"] = DefaultPageScale;
-                res["image"] = whole;
-                res["links"] = Links(s.hwnd);
-                res["results"] = Results(s.hwnd);
-                return res;
-            }
-            if (scroll == null && wantsContinuation)
-            {
-                if (Has(req, "region") || Has(req, "zoom")) throw new ArgumentException("continuation:true returns the next unseen tile at 1:1 pixels; do not combine it with region or zoom");
-                res["kind"] = "view";
-                res["session"] = SessionInfo(s);
-                res["clipboardUsed"] = false;
-                res["pageScaleFactor"] = DefaultPageScale;
-                res["image"] = CaptureContinuation();
-                res["links"] = Links(s.hwnd);
-                res["results"] = Results(s.hwnd);
-                return res;
-            }
-            if (scroll == null && storedAvailable && (Has(req, "region") || Has(req, "zoom")))
+            if (scroll == null && wantsFull && (Has(req, "region") || Has(req, "zoom")))
+                throw new ArgumentException("full_page:true returns the complete saved image unchanged; do not combine it with region or zoom");
+            if (scroll == null && wantsContinuation && (Has(req, "region") || Has(req, "zoom")))
+                throw new ArgumentException("continuation:true returns the next unseen tile at 1:1 pixels; do not combine it with region or zoom");
+
+            // Everything below reads the saved file, the continuation cursor or
+            // cached metadata. It deliberately never touches the browser: a view
+            // after idle hibernation must be instant and must not relaunch it.
+            if (scroll == null && (wantsFull || wantsContinuation || storedAvailable))
             {
                 res["kind"] = "view";
-                res["session"] = SessionInfo(s);
+                res["session"] = StoredSessionInfo();
                 res["clipboardUsed"] = false;
                 res["pageScaleFactor"] = DefaultPageScale;
-                res["image"] = CaptureStoredFullPage(req);
-                res["links"] = Links(s.hwnd);
-                res["results"] = Results(s.hwnd);
-                return res;
-            }
-            if (scroll == null && storedAvailable)
-            {
-                // With no arguments a page within the limit is returned unchanged,
-                // and a larger one gives only the top tile. The whole original is
-                // available only through full_page:true.
-                res["kind"] = "view";
-                res["session"] = SessionInfo(s);
-                res["clipboardUsed"] = false;
-                res["pageScaleFactor"] = DefaultPageScale;
-                if (storedFullPageWidth <= SnapshotLimitPx && storedFullPageHeight <= SnapshotLimitPx)
+                if (wantsFull)
                 {
+                    Dictionary<string, object> whole = StoredFullPageResult("explicit-full");
+                    nextContinuationX = -1;
+                    nextContinuationY = -1;
+                    res["image"] = whole;
+                }
+                else if (wantsContinuation)
+                {
+                    res["image"] = CaptureContinuation();
+                }
+                else if (Has(req, "region") || Has(req, "zoom"))
+                {
+                    res["image"] = CaptureStoredFullPage(req);
+                }
+                else if (storedFullPageWidth <= SnapshotLimitPx && storedFullPageHeight <= SnapshotLimitPx)
+                {
+                    // With no arguments a page within the limit is returned unchanged,
+                    // and a larger one gives only the top tile. The whole original is
+                    // available only through full_page:true.
                     Dictionary<string, object> whole = StoredFullPageResult("auto-full");
                     nextContinuationX = -1;
                     nextContinuationY = -1;
                     res["image"] = whole;
                 }
                 else res["image"] = CaptureBoundedSnapshot("auto-snapshot", false);
-                res["links"] = Links(s.hwnd);
-                res["results"] = Results(s.hwnd);
+                AttachStoredPageData(res);
                 return res;
             }
+
+            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureLiveBrowserForPage(Str(req, "browser"));
             if (scroll != null)
             {
                 AutomationElement root = AutomationElement.FromHandle(s.hwnd);
@@ -1275,12 +2070,13 @@ namespace BrowserSearch.Host
                 Thread.Sleep(900);
             }
             res["kind"] = "view";
+            res["usedLiveBrowser"] = true;
             res["session"] = SessionInfo(s);
             res["clipboardUsed"] = false;
             res["pageScaleFactor"] = DefaultPageScale;
             res["image"] = Capture(s, req);
-            res["links"] = Links(s.hwnd);
-            res["results"] = Results(s.hwnd);
+            AttachLivePageData(s, res);
+            AttachTabMetadata(res);
             return res;
         }
 
@@ -1363,7 +2159,7 @@ namespace BrowserSearch.Host
             if (query.Length == 0) throw new ArgumentException("text is required");
             if (query.Length > 500) throw new ArgumentException("text is too long (maximum 500 characters)");
             int wanted = Math.Max(1, Math.Min(200, Int(req, "occurrence", 1)));
-            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureBrowser(Str(req, "browser"));
+            BrowserSession s = active != null && Native.IsWindow(active.hwnd) ? active : EnsureLiveBrowserForPage(Str(req, "browser"));
             AutomationElement doc = null;
             var docWatch = Stopwatch.StartNew();
             while (doc == null && docWatch.ElapsedMilliseconds < 1800 && !BudgetExpired())
@@ -1478,6 +2274,7 @@ namespace BrowserSearch.Host
                 }
             }
             res["kind"] = "find";
+            res["usedLiveBrowser"] = true;
             res["session"] = SessionInfo(s);
             res["clipboardUsed"] = false;
             res["pageScaleFactor"] = DefaultPageScale;
@@ -1488,8 +2285,8 @@ namespace BrowserSearch.Host
                 { "visible", visible }, { "highlighted", highlight != null }, { "scrollMethod", method ?? "" }, { "scrollAttempts", attempts },
                 { "bounds", bounds }
             };
-            res["links"] = Links(s.hwnd);
-            res["results"] = Results(s.hwnd);
+            AttachLivePageData(s, res);
+            AttachTabMetadata(res);
             return res;
         }
 
@@ -1648,7 +2445,56 @@ namespace BrowserSearch.Host
             return rows;
         }
 
-        private static bool InvokeResult(IntPtr hwnd, int index)
+        // Read the hyperlink subtree once for both tool output fields. Before,
+        // Links() and Results() each walked every link, which doubled UIA work
+        // on dense search and article pages.
+        private static void CollectPageData(IntPtr hwnd, out List<Dictionary<string, object>> links, out List<Dictionary<string, object>> results)
+        {
+            links = new List<Dictionary<string, object>>();
+            results = new List<Dictionary<string, object>>();
+            var seenLinks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenResults = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                AutomationElement root = AutomationElement.FromHandle(hwnd);
+                var all = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink));
+                foreach (AutomationElement link in all)
+                {
+                    if (links.Count >= 60 && results.Count >= 40) break;
+                    try
+                    {
+                        string name = link.Current.Name ?? "";
+                        object pat;
+                        if (!link.TryGetCurrentPattern(ValuePattern.Pattern, out pat)) continue;
+                        string url = ((ValuePattern)pat).Current.Value ?? "";
+                        Uri uri;
+                        if (!Uri.TryCreate(url, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https")) continue;
+                        if (links.Count < 60 && seenLinks.Add(url))
+                        {
+                            string shortName = name.Length > 180 ? name.Substring(0, 180) + "…" : name;
+                            links.Add(new Dictionary<string, object> { { "title", shortName.Trim() }, { "url", url } });
+                        }
+                        if (results.Count < 40 && IsGoogleResult(url, name) && seenResults.Add(name + "\n" + url))
+                        {
+                            string shortName = name.Length > 220 ? name.Substring(0, 220) + "…" : name;
+                            results.Add(new Dictionary<string, object> { { "result", results.Count + 1 }, { "title", shortName.Trim() }, { "url", url } });
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void AttachLivePageData(BrowserSession s, Dictionary<string, object> res)
+        {
+            List<Dictionary<string, object>> links, results;
+            CollectPageData(s.hwnd, out links, out results);
+            res["links"] = links;
+            res["results"] = results;
+        }
+
+        private static bool InvokeResult(IntPtr hwnd, int index, bool asynchronous = false)
         {
             try
             {
@@ -1663,7 +2509,12 @@ namespace BrowserSearch.Host
                     if (n != index) continue;
                     object pat;
                     if (!link.TryGetCurrentPattern(InvokePattern.Pattern, out pat)) return false;
-                    ((InvokePattern)pat).Invoke();
+                    // A synchronous UIA Invoke can stay blocked until the target
+                    // site starts painting its first frame. Issue it on a worker
+                    // and let the navigation readiness checks below determine
+                    // when the destination is settled.
+                    if (asynchronous) InvokeNativeAsync(link, "Open search result #" + index);
+                    else ((InvokePattern)pat).Invoke();
                     return true;
                 }
             }
@@ -1671,31 +2522,88 @@ namespace BrowserSearch.Host
             return false;
         }
 
-        private static void CloseBrowser(bool force = false)
+        private static void ReleaseBrowserProcess(bool force)
         {
             BrowserSession s = active;
             active = null;
-            ClearStoredFullPage();
             if (s == null) return;
             try
             {
-                if (force)
+                if (!force && Native.IsWindow(s.hwnd))
                 {
-                    try { using (var p = Process.GetProcessById(s.pid)) { if (!p.HasExited) p.Kill(); } } catch { }
-                    return;
-                }
-                if (Native.IsWindow(s.hwnd))
-                {
+                    // Give the browser a short chance to flush and close its
+                    // own children cleanly. Hibernation runs after the tool
+                    // response, so this does not add latency to the request.
                     Native.PostMessage(s.hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                    var until = DateTime.UtcNow.AddSeconds(4);
-                    while (DateTime.UtcNow < until && Native.IsWindow(s.hwnd)) Thread.Sleep(80);
+                    var until = DateTime.UtcNow.AddMilliseconds(850);
+                    while (DateTime.UtcNow < until && Native.IsWindow(s.hwnd)) Thread.Sleep(35);
                 }
-                if (Native.IsWindow(s.hwnd))
+                if (s.job != IntPtr.Zero)
+                {
+                    Native.TerminateJobObject(s.job, 0);
+                    Native.CloseHandle(s.job);
+                    s.job = IntPtr.Zero;
+                }
+                else
                 {
                     try { using (var p = Process.GetProcessById(s.pid)) { if (!p.HasExited) p.Kill(); } } catch { }
+                }
+                var gone = DateTime.UtcNow.AddMilliseconds(900);
+                while (DateTime.UtcNow < gone)
+                {
+                    try { using (var p = Process.GetProcessById(s.pid)) { if (p.HasExited) break; } } catch { break; }
+                    Thread.Sleep(30);
                 }
             }
             catch { }
+        }
+
+        private static void CloseBrowser(bool force = false)
+        {
+            ReleaseBrowserProcess(force);
+            ClearStoredFullPage();
+        }
+
+        private static void CleanupTransientFiles()
+        {
+            try
+            {
+                string shots = Path.Combine(dataDir, "shots");
+                if (Directory.Exists(shots))
+                {
+                    foreach (string path in Directory.GetFiles(shots))
+                        if (storedFullPagePath == null || !string.Equals(path, storedFullPagePath, StringComparison.OrdinalIgnoreCase))
+                            try { File.Delete(path); } catch { }
+                }
+                foreach (string name in new[] { "firefox-native", "edge-native" })
+                {
+                    string dir = Path.Combine(shots, name);
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string path in Directory.GetFiles(dir)) try { File.Delete(path); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        // Drop the browser process tree but keep the logical page: its saved
+        // original, cached result URLs, links and title remain usable for
+        // read-only browser_view calls without waking any browser process.
+        private static void HibernateBrowser(string reason, bool force = false)
+        {
+            BrowserSession s = active;
+            if (s == null) return;
+            ResourceStats before = MeasureResources();
+            string browser = s.browser;
+            ReleaseBrowserProcess(force);
+            everHibernated = true;
+            lastHibernate = new Dictionary<string, object>
+            {
+                { "reason", reason }, { "atUtc", DateTime.UtcNow.ToString("o", Inv) }, { "browser", browser },
+                { "releasedWorkingSetBytes", before.browserWorkingSet }, { "releasedPrivateBytes", before.browserPrivate },
+                { "releasedProcesses", before.browserProcesses }, { "liveBrowser", false },
+                { "logicalTabsKept", tabs.Count }, { "foregroundTabId", currentTab != null ? currentTab.id : null }
+            };
+            if (debugTiming) Console.Error.WriteLine("HIBERNATE " + reason + " releasedProcesses=" + before.browserProcesses + " ws=" + before.browserWorkingSet + " priv=" + before.browserPrivate);
         }
     }
 }

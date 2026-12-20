@@ -26,7 +26,7 @@ assert.equal(typeof factory(() => ({})).apply, 'function')
 const internals = globalThis.__browserSearchInternals
 delete globalThis.__browserSearchInternals
 
-// Registration: one scoped stylesheet, four tool keys, a private locale namespace and disposers for every resource.
+// Registration: one scoped stylesheet, five tool keys, a private locale namespace and disposers for every resource.
 const registered = []
 const disposers = []
 let registeredLocale = null
@@ -57,9 +57,9 @@ try {
 assert.equal(stylesheet.textContent.includes('.bsr-lb-root'), true, 'the plugin stylesheet includes the portaled viewer and the embedded stylesheet does not')
 assert.equal('data-bsr-styles' in stylesheet.attributes, true)
 assert.equal(stylesheet.textContent.includes('font-family:inherit'), true)
-assert.equal(registered.filter((item) => item && item.name === 'tool.call.toolview').length, 4)
+assert.equal(registered.filter((item) => item && item.name === 'tool.call.toolview').length, 5)
 assert.equal(registeredLocale.namespace, 'browserSearch')
-assert.deepEqual(registered.filter((item) => item && item.name === 'tool.call.toolview').map((item) => item.key), ['browser_search', 'browser_fetch', 'browser_view', 'browser_find'])
+assert.deepEqual(registered.filter((item) => item && item.name === 'tool.call.toolview').map((item) => item.key), ['browser_search', 'browser_fetch', 'browser_view', 'browser_find', 'browser_tabs'])
 assert.ok(registered.filter((item) => item && item.name === 'tool.call.toolview').every((item) => item.locale === 'browserSearch'))
 for (const dispose of disposers) dispose()
 assert.ok(disposed >= 5, 'locale and slot registrations must expose disposers')
@@ -288,6 +288,11 @@ assert.equal(internals.titleFor('browser_search', en), 'Web search')
 assert.equal(internals.titleFor('browser_fetch', ru), 'Открыть страницу')
 assert.equal(internals.titleFor('browser_view', en), 'Page screenshot')
 assert.equal(internals.titleFor('browser_find', ru), 'Поиск на странице')
+assert.equal(internals.titleFor('browser_tabs', en), 'Browser tabs')
+assert.equal(internals.titleFor('browser_tabs', ru), 'Вкладки браузера')
+assert.equal(internals.summaryFor('browser_tabs', { action: 'list' }, null, en), 'List tabs')
+assert.equal(internals.summaryFor('browser_tabs', { action: 'select', tab: 'page-1' }, null, ru), 'Выбрать вкладку page-1')
+assert.equal(internals.summaryFor('browser_tabs', { action: 'close', tab: 'page-2' }, null, en), 'Close tab page-2')
 
 // Preview geometry: no upscaling, extreme aspect ratios clamped, useful edges kept visible.
 assert.deepEqual(internals.fitFor(200, 100), { width: 200, height: 100, objectPosition: 'center' })

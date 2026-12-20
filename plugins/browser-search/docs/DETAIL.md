@@ -1,6 +1,6 @@
 # Browser Search: technical notes
 
-Version `0.3.0-alpha.6`, Windows. This document describes how capture works and what the tools return. Installation and usage are covered in the [package README](../README.md). Russian translation: [DETAIL.ru.md](DETAIL.ru.md).
+Version `0.3.0-alpha.7`, Windows. This document describes capture, logical tabs, hibernation and what the tools return. Installation and usage are covered in the [package README](../README.md). Russian translation: [DETAIL.ru.md](DETAIL.ru.md).
 
 ## Automatic capture
 
@@ -12,13 +12,13 @@ Explicit `full_page: true` in search or fetch requests the whole screenshot rega
 
 ## Continuation queue
 
-The cursor is stored in the native host as `nextContinuationX` and `nextContinuationY`, initially `-1`. After an automatic tile of a large page, the cursor points to the next tile. It is reset on a new search or navigation, when the browser closes, when capture fails and after the whole original has been returned explicitly.
+The cursor is stored in the native host as `nextContinuationX` and `nextContinuationY`, initially `-1`. After an automatic tile of a large page, the cursor points to the next tile. It is reset on a new search or navigation, when the foreground tab closes, when capture fails and after the whole original has been returned explicitly. Hibernation by idle timeout or memory budget does not reset it: the saved original stays readable.
 
 `browser_view({ continuation: true })` takes the current coordinates, cuts `min(2048, width - x)` by `min(2048, height - y)` from the saved original, returns a PNG with `selection: "continuation"`, `snapshot: true` and `continuation: true`, and advances the cursor. Tiles are ordered row by row, left to right, then downward. For a page up to 2048 px wide they are `(0, 0)`, `(0, 2048)`, `(0, 4096)` and so on. For a page wider than 2048 px they are `(0, 0)`, `(2048, 0)`, then `(0, 2048)`, `(2048, 2048)` and so on. The final tile may be smaller than 2048 px in width or height.
 
 Each result carries `regionPixels`, `pageWidth`, `pageHeight`, `nextSlice` (or `null`) and `remainingTiles`. While another tile exists, the text includes a line beginning `Next unseen part: browser_view({continuation: true})` with the exact pixel range. After the last tile it says `End of saved page: this was the final unseen tile`. Calling continuation again with no tiles left fails with `No unseen continuation tile remains`. Calls using `region`, `zoom` or `browser_find` do not move the cursor. `browser_view({})` with no arguments returns only the top bounded tile for a large page and never returns that page in full; if the queue is already empty, the result sets `allPartsAlreadyReturned: true` and reports that no unseen continuation remains.
 
-No new capture is performed for `continuation`, `region` or `full_page: true`. All of them read the same `<temp>\shots\...-fullpage.png` or `.jpg` file, opened read-only. Tiles and regions are rectangular crops of the saved original, enlarged when `zoom` is present.
+No new capture is performed for `continuation`, `region` or `full_page: true`. All of them read the same `<temp>\shots\...-fullpage.png` or `.jpg` file, opened read-only. Tiles and regions are rectangular crops of the saved original, enlarged when `zoom` is present. These read-only operations, including `browser_view({})` for a saved page, never contact a live browser: they use the file, cursor and cached metadata even after hibernation.
 
 ## Firefox: built-in Screenshot
 
@@ -27,6 +27,8 @@ No new capture is performed for `continuation`, `region` or `full_page: true`. A
 3. The host waits for the enabled `AutomationId=full-page` button (Save full page, or its localized label) and invokes it. Firefox renders the full page image and opens its preview.
 4. The preview is ready when it shows a row of four enabled, visible `moz-button` controls sharing `AutomationId=main-button`: retry, cancel, copy and download. The host picks the rightmost button in a row that has at least three buttons of equal height, so the interface language does not matter.
 5. `InvokePattern.Invoke` on the download button starts saving. The file appears in the folder from `browser.screenshots.dir`. The host waits until its size stops changing, opens it exclusively, checks the PNG signature and dimensions through `System.Drawing.Image`, then moves it to `<temp>\shots\...-fullpage.png` without re-encoding. The clipboard is not used.
+
+Before opening Screenshot, the host waits until a Firefox navigation is settled. It polls the toolbar `AutomationId=reload-button` through UI Automation: the button is absent or disabled while a page is loading and becomes enabled when the new document is ready. The browser's title is not used for this check because different pages can share a title and slow pages can keep a placeholder title for many seconds. This readiness wait matters most after `browser_fetch({result:N})` clicks a search result: invoking Screenshot while the destination is still loading can leave Firefox's panel without the preview action row. Previously the host then slept an extra 1050 ms, and a search slept another 2200 ms. In `0.3.0-alpha.7` those fixed pauses are replaced by observed readiness; see "Request latency". If the preview does not appear within 15 seconds, the attempt is treated as failed.
 
 The profile also sets `browser.download.alwaysOpenPanel=false` and `browser.download.panel.shown=true`. Without them the built-in Screenshot opens the downloads panel; the first time it appears even with `alwaysOpenPanel=false` while `panel.shown=false`. An open panel interferes with the next Enter in the address bar: with no visible windows, Windows plays the system error sound. With these settings the panel does not appear.
 
@@ -41,13 +43,166 @@ For very large areas Firefox may call `drawSnapshot` in chunks while building it
 5. The host clicks Save. Edge saves a JPEG into the folder from its profile. The host waits for a stable file, checks the JPEG signature and dimensions and moves the file to `<temp>\shots\...-fullpage.jpg` without re-encoding.
 6. The host then invokes `AutomationId=close_button_id` and waits for the editor to close. The same Edge instance can now be used for the next navigation or search.
 
-Width limit: on a local page with `width: 3000px`, Web capture saved a JPEG only 1277 px wide, the width of the visible area. On ordinary vertical pages Edge saves the full document height. Width and height of every original are checked the same way. UI Automation timeouts and retries are expressed in milliseconds in the host; the total request budget is slightly under 5 seconds. On a failure or timeout the native host closes the private browser instance so the next call does not run into a stuck editor.
+Width limit: on a local page with `width: 3000px`, Web capture saved a JPEG only 1277 px wide, the width of the visible area. On ordinary vertical pages Edge saves the full document height. Width and height of every original are checked the same way. UI Automation timeouts and retries are expressed in milliseconds in the host. A request has a 90-second budget so cold starts, slow responses and native full-page rendering can finish; ordinary captures still complete in a few seconds. On a failure or timeout the native host closes the private browser instance so the next call does not run into a stuck editor.
+
+## Request latency: where the time goes
+
+Interactive Firefox may paint the first Google results in under half a second after typing. That is time to first paint in the user's own browser, not the round trip of Browser Search. A `browser_search` call also includes starting or waking the isolated browser instance when it is not warm, network and document loading, native full-page capture and validation, cropping, reading the accessibility tree and delivering an attachment to DSH. The 2–3 second target therefore applies to a warm tool call; the first cold start and the first call after hibernation depend on the network and browser startup.
+
+In `0.3.0-alpha.6` a warm Firefox search took about 4.0–4.3 s and the first cold search took 5.7–5.8 s. Most of that was not browser rendering but fixed host sleeps: 2200 ms after a search and 1050 ms after a navigation. `0.3.0-alpha.7` replaces them with observable readiness:
+
+- **Search.** After the document-load wait, the host reads result links from the accessibility tree and waits until there are at least three and their count has not changed for 160 ms. This normally takes 0.2–0.4 s instead of 2.2 s. Unknown markup, a captcha or absent result links fall back to the former 2200 ms upper bound; a page with no results stops after 450 ms of stable zero. The search itself is unchanged: ordinary Google, the same result rows and a native browser screenshot.
+- **Navigation.** After the document is ready the host allows 250 ms for paint instead of 1050 ms. Slow pages are still awaited: Firefox's Reload check and Edge's stable-title check are bounded at 15 s and 9 s per navigation, and the overall request budget remains 90 s.
+- **Opening `browser_fetch({result:N})`.** A synchronous `InvokePattern.Invoke` could block the host thread for 2–3 s while the browser started navigating. Invoke now runs on a UIA worker while the host concurrently waits for a real destination title and the Reload cycle. Placeholder titles `Mozilla Firefox`, `Microsoft Edge`, `New Tab` and `Untitled - …` are not considered a ready document. If a site does not answer, the wait is capped at 3.5 s for Firefox and 3 s for Edge, after which capture proceeds as before.
+- **Metadata reading.** `Links` and `Results` used to walk every hyperlink twice through UI Automation. A single traversal now collects both, and repeated `browser_view` reads use the cached lists instead of scanning the page.
+- **Warm browser.** One instance and one live tab are reused within a burst. Switching browsers, closing the foreground tab, idling past the timeout or exceeding the memory budget closes the process tree; the next request starts it again.
+
+Measurements on one machine (Windows, Firefox 162.0.1, Edge 159.0.4402.55, live Google, Wikipedia, example.com and MDN, 20 December 2026). Times are rounded and are not a guaranteed SLA: network and page markup vary.
+
+| Operation | `alpha.6`, Firefox | `alpha.7`, Firefox, warm | `alpha.7`, Edge, warm |
+| --- | --- | --- | --- |
+| First cold `browser_search` | 5.7–5.8 s | 3.3–3.9 s | 2.0–2.7 s |
+| Repeated `browser_search` | 3.8–4.3 s | 1.8–2.6 s | 1.7–2.2 s |
+| `browser_fetch` of a short page | 2.3–2.4 s | 1.5–1.7 s | 1.2–1.3 s |
+| `browser_fetch` of a tall article | 3.3–3.5 s | 2.2–2.6 s | 2.0–2.6 s |
+| Opening result #1 | 4.9–5.3 s | 2.4–2.7 s when the destination answers | depends on the site |
+
+In one final integration run, 20 tool calls succeeded. The slowest was the deliberately delayed local fixture (2.5 s response time) at 3.84 s; every other call fit in 3.03 s, with warm searches and fetches at 1.2–2.6 s. The first search in the cold profile took 3.58 s. In another run the first Google result led to an external site that did not answer in time; such a navigation takes longer and returns a placeholder-titled page, just as in `alpha.6`. The first Firefox request after hibernation takes about 3.3–3.9 s and Edge about 2 s: that is the price of releasing memory while idle.
+
+Native widths, formats, the 2048 px limit, continuation, regions, zoom, `browser_find` and `full_page: true` are unchanged. `tests/consent-and-tools.mjs` still checks native dimensions and signatures for Firefox and Edge, result rows, gap-free tiles and the page delayed by 2.5 s.
+
+## Tab system
+
+Browser Search tabs are **logical** tabs. This is a deliberate memory trade-off: every real browser renderer costs tens or hundreds of megabytes, so the host never keeps several native tabs open. At any moment there is at most one live native renderer, the foreground tab whose screenshot was just returned. Other tabs are suspended and keep only an identifier, role, browser, title, URL, result count and last-use time in host memory. That is kilobytes per tab instead of browser processes.
+
+States reported in `tab.state` and `tabs[]`:
+
+| State | Meaning | Browser renderer |
+| --- | --- | --- |
+| `live` | Foreground active tab; the browser is running and showing it | exactly one, only for this tab |
+| `hibernated` | Selected foreground tab while the browser is closed after idle, memory budget or closing the previous foreground tab | none |
+| `suspended` | Background tab with retained metadata and URL | none |
+
+Tab fields: `id` (`search`, or `page-1`, `page-2`, …), `role` (`search` or `page`), `browser`, `title`, `url`, `resultCount`, `state`, `foreground`, `nativeRenderer`, `lastUsedUtc`. Every image-bearing result carries `tab` (the active tab), `tabs` (all logical tabs) and `foregroundTabId`. `usedLiveBrowser` and `hibernateAfterResponse` are internal protocol fields.
+
+Lifecycle:
+
+1. `browser_search` updates the single `search` tab (URL, title, result count, last use) and makes it foreground. The previously active page becomes `suspended` but is not closed and has no renderer.
+2. `browser_fetch({url})` creates a new `page-N` tab and makes it foreground. The previous tab, including search results, stays suspended.
+3. `browser_fetch({result:N})` first invokes the numbered link on the live Google page when possible. After navigation it creates `page-N`, leaving `search` in the list. If the live search page is gone, the cached result URL is opened directly; this works after hibernation and after a browser reset.
+4. `browser_tabs({action:"list"})` reads only the registry and current memory estimate. It never launches a browser or renderer and never extends the idle timer. `ping` and `browser_search_doctor` behave the same way.
+5. `browser_tabs({action:"select",tab:"<id>"})` makes the tab foreground and returns a fresh screenshot. A live tab reloads at its URL in the same instance; a suspended or hibernated tab reopens by saved URL. Dynamic pages may differ from their first capture: this is a reload, not restoration of the old DOM. If the tab belongs to another browser, the previous instance is closed and the needed one starts.
+6. `browser_tabs({action:"close",tab:"<id>"})` removes a tab. Closing a suspended tab only edits metadata and does not disturb the live browser. Closing the foreground tab releases the browser (`reason: "tab-closed"`), clears the saved original and promotes the most recently used remaining tab to `hibernated`.
+7. `browser_view` with continuation, region, zoom, `full_page: true` or no arguments for a saved page reads the foreground tab's file without changing tabs. `browser_find` and scrolling act on the live foreground tab; if it was hibernated, its URL is restored in a fresh instance.
+
+Registry capacity is bounded: 8 logical tabs by default (minimum 2, maximum 64). Creating a tab beyond the limit evicts the least recently used suspended tab; the active tab and `search` are protected while other candidates exist. Latest search result URLs remain cached separately. The registry lives in `BrowserSearchHost.exe` and is lost when the host or DSH restarts, like the result cache.
+
+```js
+browser_search({ query: "web browser standards" })
+// tab: search (live)
+browser_fetch({ result: 1 })
+// tab: page-1 (live); tabs: search (suspended), page-1 (live)
+browser_view({ region: { x_percent: 0, y_percent: 0, width_percent: 100, height_percent: 50 } })
+// reads page-1's saved original; no live browser needed
+browser_tabs({ action: "list" })
+browser_tabs({ action: "select", tab: "search" })
+browser_tabs({ action: "close", tab: "page-1" })
+```
+
+Why not native browser tabs? A native renderer per tab multiplies processes and memory, and driving Firefox/Edge tab strips through UI Automation is less reliable than one active tab. Logical tabs provide the agent-relevant capability — returning to an earlier page or search — without multiplying RAM. They are explicitly documented as suspended pages that reload by URL, not instantaneous native tab restoration.
+
+## Efficiency, hibernation and memory
+
+### Why a browser is expensive
+
+One private Firefox instance on Google is not one process. On this machine its tree had 12–15 processes: the parent, several Site Isolation content processes, RDD and GPU/utility processes. Total working set reached roughly 1.5–1.8 GB and private bytes 1.35–1.55 GB. A simple local page used about 10 processes, 1.1 GB working set and 0.9 GB private bytes. Summing working sets counts shared pages several times, so it is an upper estimate; private bytes measures committed private memory. Values depend on the page, browser version, process count and environment. In the final benchmark warm Edge used about 1.0–1.1 GB working set and 0.75–0.9 GB private memory on search, and up to 1.4 GB working set on a tall article; its built-in background extensions and services are part of the tree.
+
+Logical tabs do not multiply that cost: ten suspended pages add no processes. One live tab still costs real memory, so the primary mechanism for 8–16 GB machines is **hibernating the entire instance**.
+
+### Idle hibernation
+
+By default, after **30,000 ms (30 s)** without real browser work the host closes the whole process tree. Only operations that actually used the live browser extend the timer: search, navigation, `find`, scrolling, restoring a hibernated tab. `ping`, `browser_search_doctor`, `browser_tabs({action:"list"})`, closing a background tab and reading a saved original never extend it. Otherwise one diagnostic call could pin 1.5 GB indefinitely.
+
+Hibernation releases 10–15 browser processes and leaves only the host process (typically 30–55 MB working set, about 25–50 MB idle). In the deterministic native test it released 10 processes, about 1.1 GB working set and 0.9 GB private bytes for a local Firefox page. The host records the release in `efficiency.lastHibernate`:
+
+```json
+{
+  "reason": "idle-timeout",
+  "browser": "firefox",
+  "releasedProcesses": 10,
+  "releasedWorkingSetBytes": 1117000000,
+  "releasedPrivateBytes": 916000000,
+  "logicalTabsKept": 1,
+  "foregroundTabId": "page-1",
+  "liveBrowser": false
+}
+```
+
+Hibernation keeps the last saved original on disk, the continuation cursor, cached `links` and `results`, the active logical tab and all suspended tabs. `browser_view({region})`, `{continuation:true}`, `{full_page:true}` and `{}` for a saved page therefore never start a browser. The test measured 31–39 ms and zero new OS processes. `browser_tabs({action:"list"})` after hibernation takes milliseconds and reports the active tab as `hibernated`, with `liveNativeTabs: 0`.
+
+Operations needing a live DOM — `browser_find`, `browser_view({scroll:…})`, selecting a hibernated tab, a new search or navigation — start the browser again. For `find` and scrolling the host restores the active tab's URL instead of opening Google's start page. The first such call is cold: about 3.3–3.9 s in Firefox including reload, about 2 s in Edge. `find` highlights the match again and scrolling works on the restored live page.
+
+### Memory budget
+
+The second independent guard is `DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB`, default **2048 MB**. After a request the host sums private bytes of its own process and the entire browser tree. If the total exceeds the budget, the response is still completed and sent, `resources` gets `hibernateAfterResponse: true`, and immediately after the response is flushed the browser closes with reason `memory-budget`. This guards against pathological spikes and leaks on heavy pages without cutting off capture or reducing image quality. `0` disables the memory limit; the idle timer still applies.
+
+For an 8 GB machine a stricter budget such as `768` or `1024` makes sense: the private browser is then released immediately after each response instead of waiting 30 s. The cost is a cold start on the next request, usually 2–4 s depending on browser and network. On 16 GB keep the default or choose around `1024–1536`. Warm Firefox with typical pages uses about 1.35–1.55 GB private bytes, so a budget below that puts it into "close after every request" mode. This is a deliberate choice between immediate RAM release and warm latency.
+
+### Efficiency settings
+
+Environment variables are read when the native host starts (DSH/plugin start). Invalid values fall back to defaults and out-of-range values are clamped.
+
+| Variable | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS` | `30000` | `-1…3600000` | Idle delay before hibernation. `0` closes the browser after every response; `-1` disables idle hibernation (the memory budget remains). |
+| `DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB` | `2048` | `0…262144` | Private-byte threshold for host plus browser tree after a response. `0` disables the check. It is never enforced mid-capture. |
+| `DSH_BROWSER_SEARCH_MAX_TABS` | `8` | `2…64` | Maximum logical tabs; LRU suspended tabs are evicted beyond it. |
+
+Example for an 8 GB machine:
+
+```powershell
+$env:DSH_BROWSER_SEARCH_IDLE_TIMEOUT_MS = '10000'
+$env:DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB = '900'
+# then launch DSH from this environment
+```
+
+### Process and file cleanup
+
+- **Process tree.** The browser is created suspended (`CREATE_SUSPENDED | DETACHED_PROCESS`) on its private desktop and assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` before resuming. On close the host sends `WM_CLOSE`, waits up to 850 ms for a graceful exit, then calls `TerminateJobObject` and closes the job handle. This terminates content, GPU and utility children as well as the window process and prevents orphans if the host crashes. The test verifies by OS process table that no new Firefox/Edge processes remain after idle hibernation, closing a tab and host exit.
+- **One live renderer.** Process count does not grow with logical tabs. Switching tabs reuses the instance; closing the foreground tab or switching browser releases the previous instance before starting another.
+- **Temporary files.** The current original lives until the next capture, new search/navigation, foreground tab close or exit. Derived PNGs (tiles, continuations, regions, viewports) and stale native downloads are deleted at the start of the following request, after the previous response has been delivered to Node. Plugin disposal removes the entire temp folder. This keeps disk use bounded; it does not affect RAM directly.
+- **No quality trade-offs disguised as savings.** Disabling Edge component extensions with `--disable-component-extensions-with-background-pages` reduced processes, but repeated checks showed Google presenting a captcha to Edge much more often. The flag is not shipped: stable results matter more than saving a few processes. For the same reason the plugin does not disable Firefox Fission/Site Isolation, spoof User-Agent or bypass captchas. Savings come from managing our own isolated instance and keeping one live tab, not from degrading page compatibility or completeness.
+
+### Memory accounting in responses
+
+`resources` appears in tool results and in `browser_search_doctor`:
+
+| Field | Meaning |
+| --- | --- |
+| `liveBrowser`, `liveNativeTabs` | whether the private browser is running and how many native tabs are live (0 or 1) |
+| `browserProcesses` | number of processes in the browser tree, including parent and children |
+| `browserWorkingSetBytes`, `browserPrivateBytes` | summed working sets and private bytes of browser processes |
+| `hostWorkingSetBytes`, `hostPrivateBytes` | memory of `BrowserSearchHost.exe` itself |
+| `totalWorkingSetBytes`, `totalPrivateBytes` | host plus browser totals |
+| `idleTimeoutMs`, `memoryBudgetBytes`, `maxTabs` | active efficiency policy |
+| `lastHibernate` | reason, time, browser, released process count and bytes of the latest release |
+| `hibernateAfterResponse` | present only when the browser will close after this response because of the memory budget |
+
+These are host-side estimates, not Task Manager readings. Working set includes shared pages and overstates the physical-memory delta; private bytes measures committed private memory. The budget check uses the private-byte sum.
+
+## Slow pages, retries and saved results
+
+Navigation waits and native rendering have separate limits inside the request budget. Firefox's Reload-button check runs for at most 15 seconds per navigation; a page can therefore take several seconds to respond and still be captured normally. Firefox's 15-second preview limit applies to one capture attempt, not to the whole request.
+
+If a native capture fails after the browser was navigating (for example, a preview did not appear even after the readiness wait), `Fetch` and `FetchUrl` retry once in a fresh private browser instance, provided the first attempt used less than half of the 90-second budget. `Search` also retries once in a fresh instance under the same condition. A `browser_fetch({result:N})` attempt remembers the destination address before requesting its screenshot and uses that direct address for its retry, so it does not depend on the old page or its search results still being open.
+
+The host keeps the URLs of the latest `browser_search` results separately from the live browser. When `browser_fetch({result:N})` is called, it first invokes the numbered link on the open results page. If that browser page is gone (for example because the host reset the browser after a failed capture) or the link cannot be invoked, the host opens the saved URL instead of failing with "Search result #N is not available". After a result has been opened, its resolved destination address is remembered so reopening it uses that address directly. A new `browser_search` replaces the saved list; if the host process itself exits, the list is lost and the error asks for a new search.
 
 ## Tool results and attachments
 
-`present()` in `index.js` reads the file whose path the host returned and passes its bytes to `ctx.attachments.saveImage`. Attachment names are `browser-search-snapshot.png` or `browser-fetch-snapshot.png` for an automatic tile, `browser-view-continuation.png` for a continuation, `*-fullpage.png` or `*-fullpage.jpg` for a whole original, and `browser-view.png` for a region. `mediaType` is taken from the actual file format, not from the extension.
+`present()` in `index.js` reads the file whose path the host returned and passes its bytes to `ctx.attachments.saveImage`. Attachment names are `browser-search-snapshot.png` or `browser-fetch-snapshot.png` for an automatic tile, `browser-view-continuation.png` for a continuation, `*-fullpage.png` or `*-fullpage.jpg` for a whole original, and `browser-view.png` for a region. `mediaType` is taken from the actual file format, not from the extension. Results also carry `tab`, `tabs`, `foregroundTabId`, `resources` and, when selecting a tab, `tabAction: "selected"`. `browser_tabs({action:"list"})` and `close` have no attachment: `present()` returns `kind: "tabs"`, the tab list, `closedTab` when applicable, `liveNativeTabs`, `suspendedLogicalTabs`, `resources` and `durationMs`.
 
-`resultSummary` builds the text part. For a tile, the first line starts with `Browser snapshot (not the full page)`; for a continuation it starts with `Browser snapshot continuation (not the full page)`. The following text gives the format and size of the returned PNG, the pixel range, the full page size, the source command and the next step. An explicit whole original states that it was requested with `full_page: true`; an automatic one states that the page fits the 2048 px limit. `browser_search_doctor` and `ping` report `defaultCapture: "auto"`, `snapshotLimitPx: 2048` and the list of supported full-page commands for Firefox and Edge. The client part in `client.js` parses this text and shows the browser, dimensions, format and a badge such as `Not the full page` or `Next unseen tile` in the caption. Clicking the image opens the attachment the model received in a lightbox.
+`resultSummary` builds the text part. For a tile, the first line starts with `Browser snapshot (not the full page)`; for a continuation it starts with `Browser snapshot continuation (not the full page)`. The following text gives the format and size of the returned PNG, the pixel range, the full page size, the source command and the next step. An explicit whole original states that it was requested with `full_page: true`; an automatic one states that the page fits the 2048 px limit. The `Active tab: …` line names the tab id, role and state, the number of logical tabs and the number of live native tabs. `tabsSummary()` for `browser_tabs` lists ids, titles, URLs, states, roles and result counts, plus current private browser memory or that the browser is hibernated at 0 MB. `browser_search_doctor` and `ping` report `defaultCapture: "auto"`, `snapshotLimitPx: 2048`, supported full-page commands, `efficiency` (policy and last release) and `resources`. `client.js` parses image text and shows browser, dimensions, format and a badge such as `Not the full page` or `Next unseen tile`; `browser_tabs` gets its own "Browser tabs" / "Вкладки браузера" row. Clicking an image opens the attachment the model received in a lightbox.
 
 ## Isolation and limits
 
@@ -63,11 +218,14 @@ Only installed Firefox and Microsoft Edge are supported. The plugin evaluates an
 
 `tests/consent-and-tools.mjs` is an integration test. It starts a local HTTP server with a wide page, uses a temporary `DSH_HOME`, a mock consent answerer and a mock attachment receiver, and never writes the real user's consent. It calls the registered tools and checks:
 
-- registration of the five tools, version `0.3.0-alpha.6`, automatic mode and absence of unsupported browsers from the schemas, descriptions and system guide;
+- registration of the six tools, version `0.3.0-alpha.7`, automatic mode, absence of unsupported browsers from schemas/descriptions/guide, and `browser_tabs` actions `list`, `select`, `close`;
 - that the doctor reports state without launching a browser or asking for consent;
+- that after a search `browser_tabs({action:"list"})` shows one live `search` tab with results, process count and memory without starting another browser; after opening a result it shows live `page-1` and suspended `search`; the model text and client label are correct;
 - Firefox on tall live search results: the default result is only a tile of the first 2048 px of a taller original, marked not the full page; continuation covers the rest of the page without gaps or overlap; tiles differ; continuation after the last tile fails;
+- Firefox: opening result #1 from the live Google page navigates to the destination and captures it;
 - Firefox: a `region` read with enlargement, `browser_find` with an amber outline and an unchanged saved original;
 - Firefox: a short `example.com` page returned whole by default, then no unseen continuation;
+- Firefox: a local page delayed by 2.5 seconds still returns a whole native capture instead of exhausting the request budget while the preview renders;
 - Firefox: explicit `full_page: true` on Wikipedia, after which `browser_view({})` returns only the bounded top tile;
 - Firefox: a wide local page whose original exceeds 2048 px, with the right-hand tile starting at x=2048 and no repeated columns;
 - Edge: a tall Wikipedia page whose PNG tile is cut from the native JPEG, continuation and `region` reading the same file, and explicit `full_page: true` returning the original JPEG without re-encoding;
@@ -76,3 +234,21 @@ Only installed Firefox and Microsoft Edge are supported. The plugin evaluates an
 - consent asked once, persisted, revoked by deleting the file, and refusal that writes nothing.
 
 The integration test needs Windows, installed Firefox and Edge, and network access. Google and Wikipedia can change markup or page dimensions, so the live assertions may need updating. For the `browser_find` check the test takes a word from the title of the first live result instead of relying on a fixed word in Google output.
+
+`tests/result-recovery.mjs` drives the native host directly without the DSH client. It needs Windows, installed Firefox and network access for one live Google search. It checks the same delayed-response capture and then verifies that `result:1` can be reopened after the host closes its browser, and that an unvisited saved result such as `result:2` still opens from the cached search URLs.
+
+`tests/tabs-and-efficiency.mjs` is a deterministic native-host test that needs no internet: a local HTTP server provides four pages, including a tall one. It runs the host with short timeouts supplied through the documented environment variables and checks:
+
+- an empty tab registry and `ping` without launching a browser;
+- the first tall page: a bounded 1445×2048 snapshot from a 1445×3769 original, one live `page-1`, a real process-tree count and nonzero private memory;
+- `browser_tabs list` and a `region` read create no processes, do not restart the browser and do not extend the idle timer;
+- idle hibernation: reported browser processes drop to zero, reason `idle-timeout`, released process count and bytes; an independent Windows process-table check confirms no new Firefox/Edge processes remain, while new children of an already-running user Firefox process are ignored;
+- `region` and `continuation` after hibernation never wake the browser: about 31–39 ms, the correct second tile of the tall original, `session.hibernated: true`, `pid: -1`, `liveNativeTabs: 0`; the previous response's derived files are removed while the original remains;
+- a new page after hibernation: `page-1` becomes `suspended`, `page-2` is `live`, and process count does not grow because of the suspended tab;
+- selecting `page-1`: it becomes `live`, `page-2` becomes `suspended`, title and dimensions match the reloaded page;
+- `maxTabs=3`: after four pages the least recently used suspended `page-2` is evicted while the active tab and the others remain;
+- closing a suspended tab leaves the live browser untouched; closing the foreground tab releases the process tree with reason `tab-closed` and promotes the next tab to `hibernated`; that tab can be selected and reopened;
+- a separate run with `DSH_BROWSER_SEARCH_MEMORY_BUDGET_MB=1` and idle hibernation disabled: the response sets `hibernateAfterResponse: true`, the browser closes with reason `memory-budget`, and a following `continuation` still reads from disk without launching a browser;
+- after host exit no browser processes remain.
+
+This test does not use Google and is independent of captchas and network. It needs Windows, installed Firefox and PowerShell for the OS process-table check, and takes roughly 35–45 seconds because of several idle waits and cold starts.

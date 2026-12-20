@@ -49,18 +49,29 @@ const ctx = {
 }
 apply(ctx)
 
-// Local 3000 CSS px wide page. At 130% Firefox saves a PNG wider than 2048 px.
-// The default result should be only the left 2048 px; continuation should
-// return the right side from the same saved file.
+// Local pages: a 3000 CSS px wide fixture whose 130% Firefox PNG is wider than
+// 2048 px, and a small page whose response is delayed by 2.5 seconds. The wide
+// page's default result should be only the left 2048 px; continuation returns
+// the right side. The delayed page must still finish a full capture instead of
+// tripping the host's request budget while Firefox renders its preview.
 const fixture = createServer((request, response) => {
+  if (request.url === '/slow-policy-fixture') {
+    setTimeout(() => {
+      if (response.destroyed || response.writableEnded) return
+      response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      response.end('<!doctype html><meta charset="utf-8"><title>Slow policy fixture</title><style>body{font:24px sans-serif;padding:40px}</style><h1>Slow policy fixture</h1><p>This page took 2.5 seconds to respond.</p>')
+    }, 2500)
+    return
+  }
   response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
   response.end('<!doctype html><meta charset="utf-8"><title>Wide policy fixture</title><style>html,body{margin:0;width:3000px;height:900px;overflow:hidden}body{background:linear-gradient(90deg,#fde68a 0 2048px,#0e7490 2048px)}</style><h1 style="margin:40px">Wide fixture: right cyan part starts at x=2048</h1>')
 })
 await new Promise((resolveListen) => fixture.listen(0, '127.0.0.1', resolveListen))
 fixture.unref()
 const wideFixtureUrl = `http://127.0.0.1:${fixture.address().port}/wide-policy-fixture`
+const slowFixtureUrl = `http://127.0.0.1:${fixture.address().port}/slow-policy-fixture`
 
-const allTools = ['browser_fetch', 'browser_find', 'browser_search', 'browser_search_doctor', 'browser_view']
+const allTools = ['browser_fetch', 'browser_find', 'browser_search', 'browser_search_doctor', 'browser_tabs', 'browser_view']
 assert.deepEqual([...tools.keys()].sort(), allTools)
 const toolSchemas = JSON.stringify([...tools.values()].map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters })))
 const untestedBrowser = String.fromCharCode(99, 104, 114, 111, 109, 101)
@@ -71,6 +82,8 @@ assert.equal(tools.get('browser_search').parameters.properties.full_page.default
 assert.equal(tools.get('browser_fetch').parameters.properties.full_page.default, undefined, 'full-page must not be the default')
 assert.match(tools.get('browser_view').parameters.properties.continuation.description, /next unseen tile from the saved original/)
 assert.match(tools.get('browser_view').parameters.properties.full_page.description, /Return the whole saved original in one attachment/)
+assert.deepEqual(tools.get('browser_tabs').parameters.properties.action.enum, ['list', 'select', 'close'])
+assert.match(tools.get('browser_tabs').description, /Only the foreground tab has a native renderer/)
 assert.match(ctx.guide.text, /Default capture is automatic/)
 assert.match(ctx.guide.text, /Automatic 2048px policy/)
 assert.match(ctx.guide.text, /not the full page/)
@@ -80,6 +93,8 @@ assert.match(ctx.guide.text, /not recommended for unfamiliar sites whose size is
 assert.match(ctx.guide.text, /Firefox Screenshot, Save full page \(PNG\)/)
 assert.match(ctx.guide.text, /Edge Web capture, Capture full page \(JPEG\)/)
 assert.match(ctx.guide.text, /screenshots from an installed browser/)
+assert.match(ctx.guide.text, /browser_tabs\(\{action:"list"\}\)/)
+assert.match(ctx.guide.text, /hibernates/)
 assert.equal(ctx.guide.text.toLowerCase().includes(untestedBrowser), false, 'unsupported untested browser must not be mentioned to the model')
 assert.equal(ctx.guide.interpolate, false)
 console.log('REGISTERED', [...tools.keys()].join(', '), 'prompt_chars=', ctx.guide.text.length)
@@ -97,21 +112,32 @@ const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
 const latestSaved = () => savedImages.at(-1)
 const sha = (buffer) => createHash('sha256').update(buffer).digest('hex').slice(0, 12)
 const latency = []
+const hostRequestBudgetMs = 90000
 const run = async (name, args) => {
   const startedAt = performance.now()
   const result = await tools.get(name).execute(args, exec)
   const wallMs = Math.round(performance.now() - startedAt)
   latency.push({ name, wallMs, hostMs: result.durationMs })
-  // The host budget is slightly under 5 seconds. Allow some scheduling and IPC overhead on a busy machine.
-  assert.ok(wallMs <= 5500, `${name} with ${JSON.stringify(args).slice(0, 160)} took ${wallMs}ms wall time; the limit is 5500ms`)
+  // Normal calls finish in a few seconds. Slow pages are allowed to use the
+  // host's 90-second request budget instead of failing while a preview renders.
+  assert.ok(wallMs <= hostRequestBudgetMs + 5000, `${name} with ${JSON.stringify(args).slice(0, 160)} took ${wallMs}ms wall time; the host budget is ${hostRequestBudgetMs}ms`)
   assert.ok(result.durationMs <= wallMs, 'native duration must fit inside end-to-end tool wall time')
   if (wallMs > 4000) console.log('SLOW_BUT_WITHIN_LIMIT', name, wallMs, 'ms host=', result.durationMs, JSON.stringify(args).slice(0, 120))
   return result
 }
 const renderText = (name, value) => tools.get(name).output.render({}, value)[1].text
+const assertLosslessJson = (value, label) => {
+  const walk = (node, path) => {
+    assert.notEqual(node, undefined, `${label}: undefined at ${path} is not lossless JSON`)
+    if (node === null || typeof node !== 'object') return
+    for (const [key, child] of Object.entries(node)) walk(child, `${path}.${key}`)
+  }
+  walk(value, label)
+  assert.deepEqual(JSON.parse(JSON.stringify(value)), value, `${label}: value must survive a JSON round trip`)
+}
 
 const before = await doctor()
-assert.equal(before.version, '0.3.0-alpha.6')
+assert.equal(before.version, '0.3.0-alpha.7')
 assert.deepEqual(Object.keys(before.browsers).sort(), ['edge', 'firefox'])
 assert.deepEqual(Object.keys(before.fullPage).sort(), ['edge', 'firefox'])
 assert.equal(before.fullPage.firefox.includes('Save full page'), true)
@@ -192,6 +218,25 @@ const after = await doctor()
 assert.equal(after.consent.granted, true)
 assert.equal(after.running.browser, 'firefox')
 assert.equal(after.defaultCapture, 'auto')
+assert.equal(after.efficiency.tabModel, 'single-live-native-tab-with-suspended-logical-tabs')
+assert.equal(after.resources.liveNativeTabs, 1)
+assert.ok(after.resources.browserProcesses >= 2, 'doctor should report the whole private browser process tree')
+const initialTabs = await run('browser_tabs', { action: 'list' })
+assertLosslessJson(initialTabs, 'browser_tabs list')
+assert.equal(initialTabs.kind, 'tabs')
+assert.equal(initialTabs.liveNativeTabs, 1)
+assert.equal(initialTabs.tabs.length, 1)
+assert.equal(initialTabs.tabs[0].id, 'search')
+assert.equal(initialTabs.tabs[0].role, 'search')
+assert.equal(initialTabs.tabs[0].state, 'live')
+assert.equal(initialTabs.tabs[0].foreground, true)
+assert.ok(initialTabs.tabs[0].resultCount >= 5)
+assert.equal(initialTabs.resources.liveBrowser, true)
+const initialTabsText = tools.get('browser_tabs').output.render({}, initialTabs)[0].text
+assert.match(initialTabsText, /^Browser tabs: 1 of 8 logical; 1 live native tab; private browser running\./)
+assert.match(initialTabsText, /> \[search\].*live native renderer.*search, \d+ results/)
+assert.match(initialTabsText, /Private browser memory now: \d+ MB working set in \d+ processes;/)
+console.log('TABS after search', JSON.stringify(initialTabs.tabs.map((tab) => `${tab.id}:${tab.state}`)))
 
 // Drain the remaining tiles. Each one must start directly after the previous.
 const tiles = [{ x: 0, y: 0, width: search.image.width, height: 2048 }]
@@ -291,6 +336,36 @@ assert.equal(storedAgain.image.croppedFromFullPage, true)
 assert.equal(storedAgain.image.snapshot, false)
 console.log('FIND firefox', JSON.stringify(find.match).slice(0, 220), 'image_highlighted=', find.image.highlighted, 'stored_page_height=', storedAgain.image.pageHeight)
 
+// Opening a numbered search result uses the live Google page, then captures
+// the destination. This is the "Open page" path that used to fail whenever the
+// destination or its full-page preview did not finish within five seconds.
+const openResult = await run('browser_fetch', { result: 1, browser: 'firefox' })
+assert.equal(openResult.ok, true)
+assert.equal(openResult.kind, 'fetch')
+assert.equal(openResult.session.browser, 'firefox')
+assert.ok(openResult.session.title.length > 0)
+assert.doesNotMatch(openResult.session.title, /Google (?:—|-|–)/, 'result #1 should navigate to the destination page')
+assert.ok(openResult.image.width >= 1200 && openResult.image.width <= 1500)
+assert.ok(openResult.image.height > 300)
+assert.ok(openResult.image.selection === 'auto-full' || openResult.image.selection === 'auto-snapshot')
+assert.equal(openResult.tab.role, 'page')
+assert.equal(openResult.tab.id, 'page-1')
+assert.equal(openResult.tab.state, 'live')
+assert.equal(openResult.resources.liveNativeTabs, 1)
+assert.deepEqual(openResult.tabs.map((tab) => `${tab.id}:${tab.state}`), ['search:suspended', 'page-1:live'])
+const tabsAfterOpen = await run('browser_tabs', { action: 'list' })
+assertLosslessJson(tabsAfterOpen, 'browser_tabs list after fetch')
+assert.equal(tabsAfterOpen.kind, 'tabs')
+assert.equal(tabsAfterOpen.liveNativeTabs, 1)
+assert.deepEqual(tabsAfterOpen.tabs.map((tab) => `${tab.id}:${tab.state}`), ['search:suspended', 'page-1:live'])
+assert.equal(tabsAfterOpen.resources.browserProcesses, openResult.resources.browserProcesses, 'listing tabs must not launch another browser or renderer')
+const tabsAfterOpenText = tools.get('browser_tabs').output.render({}, tabsAfterOpen)[0].text
+assert.match(tabsAfterOpenText, /^Browser tabs: 2 of 8 logical; 1 live native tab; private browser running\./)
+assert.match(tabsAfterOpenText, /\[search\].*suspended; no renderer or browser memory.*search, \d+ results/)
+assert.match(tabsAfterOpenText, /\[page-1\].*live native renderer.*page/)
+console.log('OPEN PAGE firefox result #1 =>', openResult.session.title.slice(0, 90), `${openResult.image.width}x${openResult.image.height}`, openResult.image.selection)
+console.log('TABS after opening a result', JSON.stringify(tabsAfterOpen.tabs.map((tab) => `${tab.id}:${tab.state}`)))
+
 // full_page:false gives a live viewport capture. example.com is short enough to
 // come back whole by default.
 const exampleViewport = await run('browser_fetch', { url: 'https://example.org/', browser: 'firefox', full_page: false })
@@ -341,6 +416,25 @@ assert.equal(smallAgain.image.height, small.image.height)
 assert.equal(latestSaved().name, 'browser-view-fullpage.png')
 await assert.rejects(() => run('browser_view', { continuation: true }), /No unseen continuation tile remains/)
 console.log('VIEW firefox saved short whole', `${smallAgain.image.width}x${smallAgain.image.height}`)
+
+// Regression: a page that takes 2.5 seconds to respond used to exhaust the old
+// 4.95-second request budget during Firefox's full-page preview and fail with
+// "Firefox did not finish rendering the full-page preview". Capture must wait
+// for the browser's native renderer and return the real screenshot.
+const slowStart = Date.now()
+const slow = await run('browser_fetch', { url: slowFixtureUrl, browser: 'firefox' })
+assert.equal(slow.ok, true)
+assert.equal(slow.kind, 'fetch')
+assert.equal(slow.session.browser, 'firefox')
+assert.equal(slow.session.title, 'Slow policy fixture — Mozilla Firefox')
+assert.equal(slow.image.fullPage, true)
+assert.equal(slow.image.selection, 'auto-full')
+assert.equal(slow.image.format, 'PNG')
+assert.equal(slow.image.mediaType, 'image/png')
+assert.ok(slow.image.width >= 1400 && slow.image.width <= 1500)
+assert.ok(slow.image.height > 300 && slow.image.height <= 2048)
+assert.ok(latestSaved().bytes.subarray(0, 8).equals(pngSignature))
+console.log('FETCH firefox slow response => FULL', slow.session.title, `${slow.image.width}x${slow.image.height}`, 'PNG wall_ms=', Date.now() - slowStart)
 
 // Explicit whole-page capture: full_page:true returns the full PNG even though
 // it is much taller than 2048 px.

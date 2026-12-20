@@ -17,6 +17,7 @@ window.__ModuleLoader__.load({
         'kind.fetch': 'Open page',
         'kind.view': 'Page screenshot',
         'kind.find': 'Find on page',
+        'kind.tabs': 'Browser tabs',
         'state.preparing': 'Preparing',
         'state.running': 'Running',
         'state.error': 'Failed',
@@ -35,6 +36,9 @@ window.__ModuleLoader__.load({
         'summary.scroll.bottom': 'To the bottom of the page',
         'summary.scroll.up': 'Scroll up',
         'summary.scroll.down': 'Scroll down',
+        'summary.tabs.list': 'List tabs',
+        'summary.tabs.select': 'Select tab {id}',
+        'summary.tabs.close': 'Close tab {id}',
         'badge.partial': 'Not the full page',
         'badge.nextTile': 'Next unseen tile · not the full page',
         'badge.finalTile': 'Final unseen tile · not the full page',
@@ -69,6 +73,7 @@ window.__ModuleLoader__.load({
         'kind.fetch': 'Открыть страницу',
         'kind.view': 'Снимок страницы',
         'kind.find': 'Поиск на странице',
+        'kind.tabs': 'Вкладки браузера',
         'state.preparing': 'Подготовка',
         'state.running': 'Выполняется',
         'state.error': 'Ошибка',
@@ -87,6 +92,9 @@ window.__ModuleLoader__.load({
         'summary.scroll.bottom': 'В конец страницы',
         'summary.scroll.up': 'Прокрутить вверх',
         'summary.scroll.down': 'Прокрутить вниз',
+        'summary.tabs.list': 'Список вкладок',
+        'summary.tabs.select': 'Выбрать вкладку {id}',
+        'summary.tabs.close': 'Закрыть вкладку {id}',
         'badge.partial': 'Не вся страница',
         'badge.nextTile': 'Следующий фрагмент · не вся страница',
         'badge.finalTile': 'Последний оставшийся фрагмент · не вся страница',
@@ -343,6 +351,12 @@ window.__ModuleLoader__.load({
         if (args && typeof args.text === 'string' && oneLine(args.text) !== '') return oneLine(args.text)
         return info && info.match ? oneLine(info.match.text) : ''
       }
+      if (toolName === 'browser_tabs') {
+        const action = args && typeof args.action === 'string' ? args.action : 'list'
+        const id = args && typeof args.tab === 'string' && oneLine(args.tab) !== '' ? oneLine(args.tab) : null
+        if ((action === 'select' || action === 'close') && id) return t('summary.tabs.' + action, { id })
+        return t('summary.tabs.list')
+      }
       if (toolName !== 'browser_view') return ''
       if (args) {
         if (args.continuation === true) {
@@ -373,6 +387,7 @@ window.__ModuleLoader__.load({
       if (toolName === 'browser_fetch') return t('kind.fetch')
       if (toolName === 'browser_view') return t('kind.view')
       if (toolName === 'browser_find') return t('kind.find')
+      if (toolName === 'browser_tabs') return t('kind.tabs')
       return 'Browser Search'
     }
 
@@ -705,7 +720,7 @@ window.__ModuleLoader__.load({
           return () => style.remove()
         })
         ctx.effect(() => ctx.locale.register(NS, messages))
-        const keys = ['browser_search', 'browser_fetch', 'browser_view', 'browser_find']
+        const keys = ['browser_search', 'browser_fetch', 'browser_view', 'browser_find', 'browser_tabs']
         for (const key of keys) {
           ctx.slots.inject('tool.call.toolview', () => ctx.slots.register({
             name: 'tool.call.toolview', key, locale: NS,
